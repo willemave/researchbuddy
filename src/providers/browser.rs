@@ -1,0 +1,225 @@
+//! HTTP static fetch and lazy `chromiumoxide` browser fallback behind a clean trait.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use async_trait::async_trait;
+use chromiumoxide::{Browser, BrowserConfig};
+use futures_util::StreamExt;
+use tokio::sync::Mutex;
+
+const MAX_STATIC_HTML_BYTES: usize = 8 * 1024 * 1024;
+
+const HEADFUL_RETRY_MARKERS: &[&str] = &[
+    "access denied",
+    "forbidden",
+    "captcha",
+    "robot",
+    "cloudflare",
+    "blocked",
+    "too many requests",
+    "err_http2_protocol_error",
+    "err_access_denied",
+    "err_blocked_by_client",
+    "403",
+    "429",
+];
+
+pub fn should_retry_with_browser(error_message: &str) -> bool {
+    let lowered = error_message.to_ascii_lowercase();
+    HEADFUL_RETRY_MARKERS.iter().any(|m| lowered.contains(m))
+}
+
+#[async_trait]
+pub trait BrowserFetcher: Send + Sync {
+    async fn fetch_html(&self, url: &str, timeout_ms: u64, headful: bool) -> Result<String>;
+    async fn close(&self);
+}
+
+struct BrowserHandle {
+    browser: Arc<Browser>,
+    handler: tokio::task::JoinHandle<()>,
+}
+
+/// Lazily launches headless (and optionally headful) Chromium via `chromiumoxide`
+/// only when static HTTP fetch fails or returns thin/blocked content.
+///
+/// The mutex is only held during launch/health checks, allowing concurrent page fetches
+/// across lanes, guaranteed tab cleanup, and automatic relaunch if Chromium exits.
+pub struct LazyChromiumFetcher {
+    headless: Mutex<Option<BrowserHandle>>,
+    headful: Mutex<Option<BrowserHandle>>,
+    allow_headful: bool,
+}
+
+impl LazyChromiumFetcher {
+    pub fn new(allow_headful: bool) -> Self {
+        Self {
+            headless: Mutex::new(None),
+            headful: Mutex::new(None),
+            allow_headful,
+        }
+    }
+
+    async fn launch(headful: bool) -> Result<BrowserHandle> {
+        let mut builder = BrowserConfig::builder();
+        if headful {
+            builder = builder.with_head();
+        }
+        let config = builder
+            .build()
+            .map_err(|e| anyhow!("failed to build browser config: {e}"))?;
+        let (browser, mut handler) = Browser::launch(config)
+            .await
+            .context("failed to launch Chromium via chromiumoxide")?;
+        let handle = tokio::spawn(async move {
+            while let Some(evt) = handler.next().await {
+                if evt.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(BrowserHandle {
+            browser: Arc::new(browser),
+            handler: handle,
+        })
+    }
+
+    async fn get_or_launch(&self, headful: bool) -> Result<Arc<Browser>> {
+        let slot = if headful {
+            &self.headful
+        } else {
+            &self.headless
+        };
+        let mut guard = slot.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if !existing.handler.is_finished() {
+                return Ok(existing.browser.clone());
+            }
+            // Handler exited (browser crashed); drop and relaunch.
+            *guard = None;
+        }
+        let launched = Self::launch(headful).await?;
+        let browser = launched.browser.clone();
+        *guard = Some(launched);
+        Ok(browser)
+    }
+}
+
+#[async_trait]
+impl BrowserFetcher for LazyChromiumFetcher {
+    async fn fetch_html(&self, url: &str, timeout_ms: u64, headful: bool) -> Result<String> {
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(anyhow!("only http(s) URLs are supported"));
+        }
+        if headful && !self.allow_headful {
+            return Err(anyhow!("headful fallback disabled"));
+        }
+
+        let browser = self.get_or_launch(headful).await?;
+        let timeout = Duration::from_millis(timeout_ms);
+        let page = tokio::time::timeout(timeout, browser.new_page(url))
+            .await
+            .with_context(|| format!("browser page open timed out for {url}"))?
+            .with_context(|| format!("failed to open browser page for {url}"))?;
+
+        let html_result = async {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(timeout_ms.min(8_000)),
+                page.find_element("body"),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(750)).await;
+            tokio::time::timeout(timeout, page.content())
+                .await
+                .with_context(|| format!("browser HTML read timed out for {url}"))?
+                .with_context(|| format!("failed to read browser HTML for {url}"))
+        }
+        .await;
+
+        // Always close the tab even if content read failed or timed out.
+        let _ = tokio::time::timeout(Duration::from_secs(3), page.close()).await;
+        html_result
+    }
+
+    async fn close(&self) {
+        for slot in [&self.headless, &self.headful] {
+            let mut guard = slot.lock().await;
+            if let Some(handle) = guard.take() {
+                handle.handler.abort();
+                if let Ok(mut browser) = Arc::try_unwrap(handle.browser) {
+                    let _ = browser.close().await;
+                }
+            }
+        }
+    }
+}
+
+/// Fast static HTTP HTML fetch with content-type and byte-size bounds.
+pub async fn fetch_static_html(
+    client: &reqwest::Client,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<String> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(anyhow!("only http(s) URLs are supported"));
+    }
+    let response = client
+        .get(url)
+        .timeout(Duration::from_millis(timeout_ms))
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .send()
+        .await
+        .with_context(|| format!("HTTP fetch failed for {url}"))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {} fetching {}", status.as_u16(), url));
+    }
+
+    if let Some(ct) = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let lowered = ct.to_ascii_lowercase();
+        let allowed = lowered.contains("text/")
+            || lowered.contains("html")
+            || lowered.contains("xml")
+            || lowered.contains("json");
+        if !allowed {
+            bail!("unsupported content-type '{ct}' for HTML fetch");
+        }
+    }
+
+    if let Some(len) = response.content_length() {
+        if len as usize > MAX_STATIC_HTML_BYTES {
+            bail!("HTML response too large ({len} bytes)");
+        }
+    }
+
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let data = chunk.with_context(|| format!("failed reading HTTP body for {url}"))?;
+        if bytes.len() + data.len() > MAX_STATIC_HTML_BYTES {
+            bail!("HTML response exceeded {MAX_STATIC_HTML_BYTES} bytes for {url}");
+        }
+        bytes.extend_from_slice(&data);
+    }
+
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+        .pool_max_idle_per_host(12)
+        .timeout(Duration::from_secs(30))
+        .build()
+        .context("failed to build shared HTTP client")
+}

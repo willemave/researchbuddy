@@ -28,6 +28,7 @@ pub struct SearchProvider {
     client: Client,
     backend: SearchBackend,
     api_key: String,
+    endpoint_override: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -270,11 +271,21 @@ impl SearchProvider {
             client,
             backend,
             api_key,
+            endpoint_override: None,
         }
     }
 
+    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint_override = Some(endpoint.into());
+        self
+    }
+
     pub async fn search(&self, query: &str, limit: usize) -> Result<SearchPage> {
-        self.search_at(self.backend.endpoint(), query, limit).await
+        let endpoint = self
+            .endpoint_override
+            .as_deref()
+            .unwrap_or_else(|| self.backend.endpoint());
+        self.search_at(endpoint, query, limit).await
     }
 
     async fn search_at(&self, endpoint: &str, query: &str, limit: usize) -> Result<SearchPage> {

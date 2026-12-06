@@ -1,0 +1,275 @@
+//! Research domain models: modes, lanes, source cards, synthesis, and follow-up memory.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResearchMode {
+    ProductReview,
+    RestaurantRecommendation,
+    GeneralResearch,
+}
+
+impl ResearchMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ProductReview => "product_review",
+            Self::RestaurantRecommendation => "restaurant_recommendation",
+            Self::GeneralResearch => "general_research",
+        }
+    }
+}
+
+impl fmt::Display for ResearchMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResearchModeOption {
+    Auto,
+    Product,
+    Restaurant,
+    Research,
+}
+
+impl ResearchModeOption {
+    pub fn into_mode(self) -> Option<ResearchMode> {
+        match self {
+            Self::Auto => None,
+            Self::Product => Some(ResearchMode::ProductReview),
+            Self::Restaurant => Some(ResearchMode::RestaurantRecommendation),
+            Self::Research => Some(ResearchMode::GeneralResearch),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchProviderName {
+    Exa,
+    Tavily,
+    Firecrawl,
+}
+
+impl SearchProviderName {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Exa => "exa",
+            Self::Tavily => "tavily",
+            Self::Firecrawl => "firecrawl",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exa" => Some(Self::Exa),
+            "tavily" => Some(Self::Tavily),
+            "firecrawl" => Some(Self::Firecrawl),
+            _ => None,
+        }
+    }
+
+    pub fn env_key_name(&self) -> &'static str {
+        match self {
+            Self::Exa => "EXA_API_KEY",
+            Self::Tavily => "TAVILY_API_KEY",
+            Self::Firecrawl => "FIRECRAWL_API_KEY",
+        }
+    }
+}
+
+impl fmt::Display for SearchProviderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceKind {
+    Youtube,
+    Reddit,
+    Podcast,
+    Forum,
+    Blog,
+    LocalPublication,
+    Pdf,
+    Web,
+}
+
+impl SourceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Youtube => "youtube",
+            Self::Reddit => "reddit",
+            Self::Podcast => "podcast",
+            Self::Forum => "forum",
+            Self::Blog => "blog",
+            Self::LocalPublication => "local-publication",
+            Self::Pdf => "pdf",
+            Self::Web => "web",
+        }
+    }
+
+    pub fn infer(url: &str, title: Option<&str>) -> Self {
+        let lowered = url.to_ascii_lowercase();
+        if lowered.contains("youtube.com/") || lowered.contains("youtu.be/") {
+            return Self::Youtube;
+        }
+        if lowered.contains("reddit.com") {
+            return Self::Reddit;
+        }
+        if crate::providers::media::podcast::is_podcast_url(url, title) {
+            return Self::Podcast;
+        }
+        if ["forum", "community", "board", "discourse"]
+            .iter()
+            .any(|m| lowered.contains(m))
+        {
+            return Self::Forum;
+        }
+        if ["substack.com", "medium.com", "/blog", "blog."]
+            .iter()
+            .any(|m| lowered.contains(m))
+        {
+            return Self::Blog;
+        }
+        if [
+            "eater.com",
+            "infatuation.com",
+            "timeout.com",
+            "magazine",
+            "local",
+        ]
+        .iter()
+        .any(|m| lowered.contains(m))
+        {
+            return Self::LocalPublication;
+        }
+        if lowered.ends_with(".pdf") || lowered.contains(".pdf?") {
+            return Self::Pdf;
+        }
+        Self::Web
+    }
+}
+
+impl fmt::Display for SourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchQuery {
+    pub query: String,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaneSpec {
+    pub name: String,
+    pub goal: String,
+    pub seed_queries: Vec<SearchQuery>,
+    #[serde(default)]
+    pub url_budget: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LanePlan {
+    pub lanes: Vec<LaneSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaneRefinement {
+    pub queries: Vec<SearchQuery>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceDigest {
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaneSynthesis {
+    pub summary: String,
+    pub key_findings: Vec<String>,
+    pub sources: Vec<SourceDigest>,
+    #[serde(default)]
+    pub gaps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewSynthesis {
+    pub summary: String,
+    pub key_findings: Vec<String>,
+    pub recommendation: String,
+    pub sources: Vec<SourceDigest>,
+    #[serde(default)]
+    pub gaps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UrlTask {
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub source_query: String,
+    pub lane_name: String,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub provider_markdown: Option<String>,
+    #[serde(default)]
+    pub provider_html: Option<String>,
+    #[serde(default)]
+    pub provider_snippet: Option<String>,
+    #[serde(default)]
+    pub fused_score: f64,
+    #[serde(default)]
+    pub discoveries: Vec<crate::retrieval::Discovery>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LaneResult {
+    pub lane_name: String,
+    pub goal: String,
+    pub url_tasks: Vec<UrlTask>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceCard {
+    pub lane_name: String,
+    pub lane_goal: String,
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub source_query: Option<String>,
+    pub source_kind: String,
+    pub distilled_text: String,
+    pub relevance_score: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discoveries: Vec<crate::retrieval::Discovery>,
+}
+
+impl SourceCard {
+    pub fn value_density(&self) -> f64 {
+        self.relevance_score as f64 / (self.distilled_text.chars().count().max(200) as f64)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FollowupMemory {
+    pub run_id: String,
+    pub prompt: String,
+    pub synthesis_markdown: String,
+    #[serde(default)]
+    pub source_cards: Vec<SourceCard>,
+}

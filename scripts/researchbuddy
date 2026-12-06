@@ -2,11 +2,14 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
+BIN="$ROOT_DIR/target/release/researchbuddy"
 
-if ! command -v uv >/dev/null 2>&1; then
-  echo "uv not found. Install uv first: https://docs.astral.sh/uv/" >&2
-  exit 1
+if [[ ! -x "$BIN" ]] || find "$ROOT_DIR/src" "$ROOT_DIR/Cargo.toml" -newer "$BIN" -print -quit | grep -q .; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "cargo not found. Install Rust first: https://rustup.rs/" >&2
+    exit 1
+  fi
+  cargo build --release --manifest-path "$ROOT_DIR/Cargo.toml" >&2
 fi
 
-exec uv run --project "$ROOT_DIR" researchbuddy "$@"
+exec "$BIN" "$@"
