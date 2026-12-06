@@ -9,6 +9,7 @@ pub enum SearchBackend {
     Exa {
         search_type: String,
         user_location: String,
+        highlight_characters: Option<usize>,
     },
     Tavily {
         depth: String,
@@ -83,13 +84,17 @@ impl SearchBackend {
             Self::Exa {
                 search_type,
                 user_location,
-            } => (
-                limit,
-                json!({
-                    "query":query, "numResults":limit, "userLocation":user_location,
-                    "type":search_type, "contents":{"text":true}
-                }),
-            ),
+                highlight_characters,
+            } => {
+                let contents = match highlight_characters {
+                    Some(n) => json!({"highlights":{"maxCharacters":n}}),
+                    None => json!({"text":true}),
+                };
+                (
+                    limit,
+                    json!({"query":query,"numResults":limit,"userLocation":user_location,"type":search_type,"contents":contents}),
+                )
+            }
             Self::Tavily {
                 depth,
                 topic,
@@ -189,7 +194,20 @@ impl SearchBackend {
                         .and_then(Value::as_u64)
                         .is_some_and(|code| !(200..300).contains(&code));
                 let (snippet, markdown) = match self {
-                    Self::Exa { .. } => (None, string("text")),
+                    Self::Exa { .. } => {
+                        let excerpts = item
+                            .get("highlights")
+                            .and_then(Value::as_array)
+                            .map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .filter(|text| !text.trim().is_empty());
+                        (excerpts, string("text"))
+                    }
                     Self::Tavily { .. } => (string("content"), string("raw_content")),
                     Self::Firecrawl { .. } => (string("description"), string("markdown")),
                 };
@@ -214,6 +232,39 @@ impl SearchBackend {
 }
 
 impl SearchProvider {
+    pub fn from_settings(client: Client, settings: &crate::config::Settings) -> Result<Self> {
+        use crate::domain::SearchProviderName;
+        let provider = settings.effective_search_provider();
+        let backend = match provider {
+            SearchProviderName::Exa => SearchBackend::Exa {
+                search_type: settings.exa_search_type.clone(),
+                user_location: settings.exa_user_location.clone(),
+                highlight_characters: match settings.exa_contents_mode.trim() {
+                    "highlights" => Some(settings.exa_max_characters),
+                    "text" => None,
+                    other => {
+                        bail!("unknown EXA_CONTENTS_MODE {other:?}, expected text or highlights")
+                    }
+                },
+            },
+            SearchProviderName::Tavily => SearchBackend::Tavily {
+                depth: settings.tavily_search_depth.clone(),
+                topic: settings.tavily_topic.clone(),
+                auto_parameters: settings.tavily_auto_parameters,
+                max_results: settings.tavily_max_results,
+            },
+            SearchProviderName::Firecrawl => SearchBackend::Firecrawl {
+                country: settings.firecrawl_country.clone(),
+                location: settings.firecrawl_location.clone(),
+            },
+        };
+        Ok(Self::new(
+            client,
+            backend,
+            settings.search_provider_api_key(Some(provider)).into(),
+        ))
+    }
+
     pub fn new(client: Client, backend: SearchBackend, api_key: String) -> Self {
         Self {
             client,
@@ -271,6 +322,7 @@ mod tests {
                 SearchBackend::Exa {
                     search_type: "lite".into(),
                     user_location: "US".into(),
+                    highlight_characters: None,
                 },
                 json!({"type":"lite","numResults":10,"contents":{"text":true}}),
                 json!({"results":[{"url":"https://paper.test","text":"Exa document"}]}),
@@ -316,10 +368,37 @@ mod tests {
     }
 
     #[test]
+    fn highlights_are_budgeted_and_stay_separate_from_fetched_documents() {
+        let settings = crate::config::Settings::from_env_map(&std::collections::HashMap::from([
+            ("SEARCH_PROVIDER".into(), "exa".into()),
+            ("EXA_CONTENTS_MODE".into(), "highlights".into()),
+            ("EXA_MAX_CHARACTERS".into(), "4000".into()),
+        ]));
+        let backend = SearchProvider::from_settings(Client::new(), &settings)
+            .unwrap()
+            .backend;
+        let (_, payload) = backend.payload("q", 10);
+        assert_eq!(
+            payload["contents"],
+            json!({"highlights":{"maxCharacters":4000}})
+        );
+        let page = backend
+            .parse(
+                "q",
+                10,
+                &json!({"results":[{"url":"https://paper.test","highlights":["a","b"]}]}),
+            )
+            .unwrap();
+        assert_eq!(page.hits[0].snippet.as_deref(), Some("a\nb"));
+        assert!(page.hits[0].markdown.is_none());
+    }
+
+    #[test]
     fn exa_prefers_reported_cost_and_accounts_for_extra_results() {
         let backend = SearchBackend::Exa {
             search_type: "auto".into(),
             user_location: "US".into(),
+            highlight_characters: None,
         };
         let response = json!({"costDollars":{"total":0.019},"results":[{"url":"https://x.test","text":"Document"}]});
         let page = backend.parse("one", 20, &response).unwrap();
