@@ -19,10 +19,25 @@ use crate::domain::LlmUsage;
 pub const RESEARCHBUDDY_CODEX_HOME_ENV: &str = "RESEARCHBUDDY_CODEX_HOME";
 pub const RESEARCHBUDDY_CLAUDE_CONFIG_DIR_ENV: &str = "RESEARCHBUDDY_CLAUDE_CONFIG_DIR";
 
+pub const DEFAULT_OPENAI_STRONG_MODEL: &str = "gpt-6.2-sol";
+pub const DEFAULT_OPENAI_FAST_MODEL: &str = "gpt-6.1-terra";
+pub const DEFAULT_CLAUDE_STRONG_MODEL: &str = "opus";
+pub const DEFAULT_CLAUDE_FAST_MODEL: &str = "sonnet";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModelTier {
+    /// Higher-capability model for lane planning, final synthesis, and follow-up Q&A.
+    #[default]
+    Strong,
+    /// Efficient model for query refinement, lane/merge summaries, and media summaries.
+    Fast,
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmRequest {
     pub prompt: String,
     pub model_name: Option<String>,
+    pub tier: ModelTier,
     pub output_schema: Option<Value>,
     pub timeout_seconds: Option<u64>,
     pub cwd: Option<PathBuf>,
@@ -33,6 +48,7 @@ impl LlmRequest {
         Self {
             prompt: prompt.into(),
             model_name,
+            tier: ModelTier::Strong,
             output_schema: None,
             timeout_seconds: None,
             cwd: None,
@@ -47,10 +63,16 @@ impl LlmRequest {
         Self {
             prompt: prompt.into(),
             model_name,
+            tier: ModelTier::Strong,
             output_schema: Some(schema),
             timeout_seconds: None,
             cwd: None,
         }
+    }
+
+    pub fn with_tier(mut self, tier: ModelTier) -> Self {
+        self.tier = tier;
+        self
     }
 }
 
@@ -216,6 +238,39 @@ impl LlmRunner for LocalHarnessRunner {
     }
 }
 
+fn build_codex_args(
+    settings: &Settings,
+    req: &LlmRequest,
+    output_path: &Path,
+    schema_path: Option<&Path>,
+) -> Vec<String> {
+    let model = resolve_effective_model(
+        "codex",
+        req.model_name.as_deref(),
+        &settings.default_model,
+        req.tier,
+    );
+
+    let mut args = vec![
+        "exec".to_string(),
+        "--json".to_string(),
+        "--output-last-message".to_string(),
+        output_path.to_string_lossy().to_string(),
+    ];
+    if let Some(m) = model {
+        args.extend(["--model".to_string(), m.to_string()]);
+    }
+    if let Some(path) = schema_path {
+        args.extend([
+            "--output-schema".to_string(),
+            path.to_string_lossy().to_string(),
+        ]);
+    }
+    args.extend(codex_common_flags(settings));
+    args.push(req.prompt.clone());
+    args
+}
+
 async fn run_codex_harness(
     settings: &Settings,
     harness: &LocalAgentHarness,
@@ -227,28 +282,17 @@ async fn run_codex_harness(
     let output_path = output_file.path().to_path_buf();
 
     let mut schema_file: Option<NamedTempFile> = None;
-    let model = resolve_effective_model(req.model_name.as_deref(), &settings.default_model);
-
-    let mut args = vec![
-        "exec".to_string(),
-        "--json".to_string(),
-        "--output-last-message".to_string(),
-        output_path.to_string_lossy().to_string(),
-    ];
-    if let Some(m) = model {
-        args.extend(["--model".to_string(), m.to_string()]);
-    }
     if let Some(ref schema) = req.output_schema {
         let f = NamedTempFile::with_prefix("researchbuddy-codex-schema-")?;
         fs::write(f.path(), serde_json::to_string(schema)?)?;
-        args.extend([
-            "--output-schema".to_string(),
-            f.path().to_string_lossy().to_string(),
-        ]);
         schema_file = Some(f);
     }
-    args.extend(codex_common_flags(settings));
-    args.push(req.prompt.clone());
+    let args = build_codex_args(
+        settings,
+        req,
+        &output_path,
+        schema_file.as_ref().map(|f| f.path()),
+    );
 
     let (code, stdout, stderr) = run_subprocess(
         &harness.executable,
@@ -282,8 +326,12 @@ fn build_claude_args(settings: &Settings, req: &LlmRequest) -> Result<Vec<String
         "stream-json".to_string(),
         "--verbose".to_string(),
     ];
-    if let Some(model) = resolve_effective_model(req.model_name.as_deref(), &settings.default_model)
-    {
+    if let Some(model) = resolve_effective_model(
+        "claude",
+        req.model_name.as_deref(),
+        &settings.default_model,
+        req.tier,
+    ) {
         args.extend(["--model".to_string(), model.to_string()]);
     }
     if let Some(ref schema) = req.output_schema {
@@ -728,17 +776,26 @@ pub fn strip_json_fences(raw: &str) -> &str {
     trimmed
 }
 
-fn resolve_effective_model<'a>(
+pub fn resolve_effective_model<'a>(
+    harness_name: &str,
     requested: Option<&'a str>,
     default_model: &'a str,
+    tier: ModelTier,
 ) -> Option<&'a str> {
-    requested
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let trimmed = default_model.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        })
+    if let Some(m) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(m);
+    }
+    let trimmed_default = default_model.trim();
+    if !trimmed_default.is_empty() {
+        return Some(trimmed_default);
+    }
+    match (harness_name, tier) {
+        ("codex", ModelTier::Strong) => Some(DEFAULT_OPENAI_STRONG_MODEL),
+        ("codex", ModelTier::Fast) => Some(DEFAULT_OPENAI_FAST_MODEL),
+        ("claude", ModelTier::Strong) => Some(DEFAULT_CLAUDE_STRONG_MODEL),
+        ("claude", ModelTier::Fast) => Some(DEFAULT_CLAUDE_FAST_MODEL),
+        _ => None,
+    }
 }
 
 /// Prefer structured JSON error messages from stdout (e.g. Codex `{"type":"error"}`
@@ -841,12 +898,31 @@ mod tests {
     }
 
     #[test]
-    fn claude_args_include_verbose_and_omit_empty_model() {
+    fn harness_defaults_select_sol_terra_for_codex_and_opus_sonnet_for_claude() {
         let settings = Settings::from_env_map(&HashMap::new());
-        let req = LlmRequest::text("hello", Some(String::new()));
-        let args = build_claude_args(&settings, &req).unwrap();
-        assert!(args.contains(&"--verbose".to_string()));
-        assert!(!args.contains(&"--model".to_string()));
+        let strong_req = LlmRequest::text("hello", Some(String::new()));
+        let fast_req = LlmRequest::text("hello", Some(String::new())).with_tier(ModelTier::Fast);
+
+        let codex_strong = build_codex_args(&settings, &strong_req, Path::new("/tmp/o"), None);
+        assert!(codex_strong
+            .windows(2)
+            .any(|w| w == ["--model", DEFAULT_OPENAI_STRONG_MODEL]));
+
+        let codex_fast = build_codex_args(&settings, &fast_req, Path::new("/tmp/o"), None);
+        assert!(codex_fast
+            .windows(2)
+            .any(|w| w == ["--model", DEFAULT_OPENAI_FAST_MODEL]));
+
+        let claude_strong = build_claude_args(&settings, &strong_req).unwrap();
+        assert!(claude_strong.contains(&"--verbose".to_string()));
+        assert!(claude_strong
+            .windows(2)
+            .any(|w| w == ["--model", DEFAULT_CLAUDE_STRONG_MODEL]));
+
+        let claude_fast = build_claude_args(&settings, &fast_req).unwrap();
+        assert!(claude_fast
+            .windows(2)
+            .any(|w| w == ["--model", DEFAULT_CLAUDE_FAST_MODEL]));
     }
 
     #[test]

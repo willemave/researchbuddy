@@ -12,6 +12,7 @@ use crate::domain::{LaneSynthesis, ReviewSynthesis, SourceCard, UsageTracker};
 use crate::llm::{
     build_final_synthesis_prompt, build_lane_synthesis_prompt, build_merge_synthesis_prompt,
     lane_synthesis_schema, review_synthesis_schema, run_structured, LlmRequest, LlmRunner,
+    ModelTier,
 };
 use crate::text::{estimate_tokens, format_source_cards, mmr_rank_texts, ResearchProfile};
 
@@ -173,7 +174,8 @@ pub async fn synthesize_lane(
         ),
         Some(model.clone()),
         lane_synthesis_schema(),
-    );
+    )
+    .with_tier(ModelTier::Fast);
     req.timeout_seconds = Some(timeout);
 
     let (result, response): (LaneSynthesis, _) = run_structured(llm, req, "LaneSynthesis").await?;
@@ -209,7 +211,8 @@ pub async fn synthesize_merge_node(
         ),
         Some(model.clone()),
         lane_synthesis_schema(),
-    );
+    )
+    .with_tier(ModelTier::Fast);
     req.timeout_seconds = Some(timeout);
 
     let (result, response): (LaneSynthesis, _) = run_structured(llm, req, "MergeSynthesis").await?;

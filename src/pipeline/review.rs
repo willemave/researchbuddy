@@ -24,7 +24,7 @@ use crate::domain::{
     UrlRecord, UrlStatus, UrlTask, UsageSnapshot, UsageTracker, YouTubeTranscript,
 };
 use crate::llm::{
-    build_lane_synthesis_prompt, build_transcript_summary_prompt, LlmRequest, LlmRunner,
+    build_lane_synthesis_prompt, build_transcript_summary_prompt, LlmRequest, LlmRunner, ModelTier,
 };
 use crate::pipeline::planning::plan_lanes;
 use crate::pipeline::refinement::refine_lane_queries;
@@ -1007,7 +1007,10 @@ async fn collect_youtube_transcripts(
                     &item.url,
                     "YouTube",
                 );
-                let usage = match llm.run(LlmRequest::text(prompt, Some(model.clone()))).await {
+                let usage = match llm
+                    .run(LlmRequest::text(prompt, Some(model.clone())).with_tier(ModelTier::Fast))
+                    .await
+                {
                     Ok(resp) if !resp.message.trim().is_empty() => {
                         item.transcript = clip_chars(&resp.message, max_chars);
                         Some((resp.usage, model))
@@ -1097,7 +1100,10 @@ async fn collect_podcast_transcripts(
                     &item.url,
                     "podcast",
                 );
-                let usage = match llm.run(LlmRequest::text(prompt, Some(model.clone()))).await {
+                let usage = match llm
+                    .run(LlmRequest::text(prompt, Some(model.clone())).with_tier(ModelTier::Fast))
+                    .await
+                {
                     Ok(resp) if !resp.message.trim().is_empty() => {
                         item.transcript = clip_chars(&resp.message, max_chars);
                         Some((resp.usage, model))

@@ -9,7 +9,7 @@ use tracing::warn;
 use url::Url;
 
 use crate::config::Settings;
-use crate::llm::{build_pdf_summary_prompt, LlmRequest, LlmRunner};
+use crate::llm::{build_pdf_summary_prompt, LlmRequest, LlmRunner, ModelTier};
 use crate::providers::media::CustomContent;
 use crate::storage::url_to_filename;
 use crate::text::clip_chars;
@@ -99,10 +99,13 @@ pub async fn fetch_pdf_content(
 
     let llm_input = clip_chars(cleaned, settings.pdf_input_max_chars);
     let (summary, usage) = match llm
-        .run(LlmRequest::text(
-            build_pdf_summary_prompt(&llm_input, url),
-            Some(settings.pdf_model_name.clone()),
-        ))
+        .run(
+            LlmRequest::text(
+                build_pdf_summary_prompt(&llm_input, url),
+                Some(settings.pdf_model_name.clone()),
+            )
+            .with_tier(ModelTier::Fast),
+        )
         .await
     {
         Ok(resp) if !resp.message.trim().is_empty() => {

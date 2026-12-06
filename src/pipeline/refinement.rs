@@ -6,6 +6,7 @@ use crate::config::Settings;
 use crate::domain::{LaneRefinement, UsageTracker};
 use crate::llm::{
     build_lane_refiner_prompt, lane_refinement_schema, run_structured, LlmRequest, LlmRunner,
+    ModelTier,
 };
 use crate::pipeline::planning::query_utility_score;
 use crate::text::{dedupe_items_by_text, ResearchProfile};
@@ -29,7 +30,8 @@ pub async fn refine_lane_queries(
         build_lane_refiner_prompt(prompt, lane_name, lane_goal, evidence_snippets, profile),
         Some(model.clone()),
         lane_refinement_schema(),
-    );
+    )
+    .with_tier(ModelTier::Fast);
     let (result, response): (LaneRefinement, _) =
         run_structured(llm, req, "LaneRefinement").await?;
     if let Some(tracker) = usage_tracker {
