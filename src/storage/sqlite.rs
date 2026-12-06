@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::domain::{RunRecord, RunRuntimeRecord, RunStatus, UrlRecord, UrlStatus};
 
@@ -33,7 +33,7 @@ impl Storage {
         }
         let conn = Connection::open(&self.db_path)
             .with_context(|| format!("failed to open sqlite db {}", self.db_path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(Duration::from_secs(10))?;
         Ok(conn)
     }
 
@@ -86,6 +86,93 @@ impl Storage {
         )
         .context("failed to initialize sqlite schema")?;
         Ok(())
+    }
+
+    /// Atomically verify no other live `in_progress` run exists and admit this run.
+    ///
+    /// Acquires a SQLite `BEGIN IMMEDIATE` write lock across processes so two simultaneous
+    /// `researchbuddy start` invocations cannot both observe an empty active set.
+    /// Returns `Ok(Some((live_run_id, live_pid)))` when blocked, or `Ok(None)` when admitted.
+    pub fn admit_start_run<F>(
+        &self,
+        run: &RunRecord,
+        runtime: &RunRuntimeRecord,
+        scope: &str,
+        is_pid_alive: F,
+    ) -> Result<Option<(String, u32)>>
+    where
+        F: Fn(u32) -> bool,
+    {
+        self.init_db()?;
+        let mut conn = self.open()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut stmt = tx.prepare(
+                "SELECT r.run_id, rt.pid
+                 FROM runs r
+                 INNER JOIN run_runtime rt ON r.run_id = rt.run_id
+                 WHERE r.status = ?1
+                 ORDER BY r.created_at DESC",
+            )?;
+            let mut rows = stmt.query(params![RunStatus::InProgress.as_str()])?;
+            while let Some(row) = rows.next()? {
+                let existing_id: String = row.get(0)?;
+                let existing_pid: Option<i64> = row.get(1)?;
+                if let Some(pid) = existing_pid.and_then(|p| u32::try_from(p).ok()) {
+                    if is_pid_alive(pid) {
+                        return Ok(Some((existing_id, pid)));
+                    }
+                }
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO runs (run_id, prompt, created_at, status, max_urls, max_agents, headful, output_dir)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                run.run_id,
+                run.prompt,
+                run.created_at.to_rfc3339(),
+                run.status.as_str(),
+                run.max_urls as i64,
+                run.max_agents as i64,
+                if run.headful { 1i64 } else { 0i64 },
+                run.output_dir.to_string_lossy().as_ref(),
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO current_run (scope, run_id, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(scope) DO UPDATE SET
+                 run_id = excluded.run_id,
+                 updated_at = excluded.updated_at",
+            params![scope, run.run_id, Utc::now().to_rfc3339()],
+        )?;
+        tx.execute(
+            "INSERT INTO run_runtime (run_id, pid, log_path, started_at, updated_at, finished_at, exit_code)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(run_id) DO UPDATE SET
+                 pid = excluded.pid,
+                 log_path = excluded.log_path,
+                 started_at = excluded.started_at,
+                 updated_at = excluded.updated_at,
+                 finished_at = COALESCE(run_runtime.finished_at, excluded.finished_at),
+                 exit_code = COALESCE(run_runtime.exit_code, excluded.exit_code)",
+            params![
+                runtime.run_id,
+                runtime.pid.map(|p| p as i64),
+                runtime
+                    .log_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string()),
+                runtime.started_at.to_rfc3339(),
+                runtime.updated_at.to_rfc3339(),
+                runtime.finished_at.map(|t| t.to_rfc3339()),
+                runtime.exit_code,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(None)
     }
 
     pub fn create_run(&self, run: &RunRecord) -> Result<()> {

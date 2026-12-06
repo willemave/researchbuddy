@@ -14,7 +14,7 @@ use crate::llm::{
     build_followup_answer_prompt, build_followup_answer_prompt_from_markdown, LlmRequest, LlmRunner,
 };
 use crate::pipeline::synthesis::pack_source_cards;
-use crate::storage::{find_url_artifact, Storage};
+use crate::storage::{find_url_artifact, resolve_stored_artifact_path, Storage};
 use crate::text::{build_source_card, score_source_card, tokenize_score_terms};
 
 pub fn load_followup_memory(
@@ -135,9 +135,10 @@ fn rebuild_followup_memory(
     for record in url_records {
         let md_path = record
             .markdown_path
-            .as_ref()
-            .filter(|p| p.exists())
-            .cloned()
+            .as_deref()
+            .and_then(|p| {
+                resolve_stored_artifact_path(p, run_dir, Some("markdown"), Some(storage.db_path()))
+            })
             .or_else(|| {
                 find_url_artifact(&markdown_dir, &record.url, ".md", record.title.as_deref())
             });

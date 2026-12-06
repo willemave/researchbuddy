@@ -220,7 +220,7 @@ async fn run_codex_harness(
     let output_path = output_file.path().to_path_buf();
 
     let mut schema_file: Option<NamedTempFile> = None;
-    let model = req.model_name.as_deref().unwrap_or(&settings.default_model);
+    let model = resolve_effective_model(req.model_name.as_deref(), &settings.default_model);
 
     let mut args = vec![
         "exec".to_string(),
@@ -228,8 +228,8 @@ async fn run_codex_harness(
         "--output-last-message".to_string(),
         output_path.to_string_lossy().to_string(),
     ];
-    if !model.is_empty() {
-        args.extend(["--model".to_string(), model.to_string()]);
+    if let Some(m) = model {
+        args.extend(["--model".to_string(), m.to_string()]);
     }
     if let Some(ref schema) = req.output_schema {
         let f = NamedTempFile::with_prefix("researchbuddy-codex-schema-")?;
@@ -254,11 +254,7 @@ async fn run_codex_harness(
     drop(schema_file);
 
     if code != 0 {
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
-        };
+        let detail = extract_exec_failure_detail(&stdout, &stderr);
         bail!("local agent exec failed with exit code {code}: {detail}");
     }
 
@@ -271,6 +267,25 @@ async fn run_codex_harness(
     })
 }
 
+fn build_claude_args(settings: &Settings, req: &LlmRequest) -> Result<Vec<String>> {
+    let mut args = vec![
+        "--print".to_string(),
+        req.prompt.clone(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+    ];
+    if let Some(model) = resolve_effective_model(req.model_name.as_deref(), &settings.default_model)
+    {
+        args.extend(["--model".to_string(), model.to_string()]);
+    }
+    if let Some(ref schema) = req.output_schema {
+        args.extend(["--json-schema".to_string(), serde_json::to_string(schema)?]);
+    }
+    args.extend(resolved_extra_args(settings));
+    Ok(args)
+}
+
 async fn run_claude_harness(
     settings: &Settings,
     harness: &LocalAgentHarness,
@@ -278,19 +293,7 @@ async fn run_claude_harness(
     timeout_secs: u64,
     cwd: &Path,
 ) -> Result<LlmResponse> {
-    let mut args = vec![
-        "--print".to_string(),
-        req.prompt.clone(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-    ];
-    if let Some(ref model) = req.model_name {
-        args.extend(["--model".to_string(), model.clone()]);
-    }
-    if let Some(ref schema) = req.output_schema {
-        args.extend(["--json-schema".to_string(), serde_json::to_string(schema)?]);
-    }
-    args.extend(resolved_extra_args(settings));
+    let args = build_claude_args(settings, req)?;
 
     let (code, stdout, stderr) = run_subprocess(
         &harness.executable,
@@ -302,11 +305,7 @@ async fn run_claude_harness(
     .await?;
 
     if code != 0 {
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
-        };
+        let detail = extract_exec_failure_detail(&stdout, &stderr);
         bail!("local agent exec failed with exit code {code}: {detail}");
     }
 
@@ -347,11 +346,7 @@ async fn run_amp_harness(
     .await?;
 
     if code != 0 {
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
-        };
+        let detail = extract_exec_failure_detail(&stdout, &stderr);
         bail!("local agent exec failed with exit code {code}: {detail}");
     }
 
@@ -726,6 +721,64 @@ pub fn strip_json_fences(raw: &str) -> &str {
     trimmed
 }
 
+fn resolve_effective_model<'a>(
+    requested: Option<&'a str>,
+    default_model: &'a str,
+) -> Option<&'a str> {
+    requested
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let trimmed = default_model.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+}
+
+/// Prefer structured JSON error messages from stdout (e.g. Codex `{"type":"error"}`
+/// or `turn.failed` events) over generic progress stderr lines like
+/// `Reading additional input from stdin...`.
+pub fn extract_exec_failure_detail(stdout: &str, stderr: &str) -> String {
+    let mut structured_errors: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        let Ok(payload) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let kind = payload.get("type").and_then(Value::as_str);
+        let msg = match kind {
+            Some("error") => payload.get("message").and_then(Value::as_str).or_else(|| {
+                payload
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+            }),
+            Some("turn.failed") => payload
+                .get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("message").and_then(Value::as_str)),
+            Some("result") if payload.get("is_error").and_then(Value::as_bool) == Some(true) => {
+                payload
+                    .get("error")
+                    .or_else(|| payload.get("result"))
+                    .and_then(Value::as_str)
+            }
+            _ => None,
+        };
+        if let Some(m) = msg.map(str::trim).filter(|s| !s.is_empty()) {
+            if !structured_errors.iter().any(|existing| existing == m) {
+                structured_errors.push(m.to_string());
+            }
+        }
+    }
+    if !structured_errors.is_empty() {
+        return structured_errors.join(" | ");
+    }
+    if !stderr.trim().is_empty() {
+        return stderr.trim().to_string();
+    }
+    stdout.trim().to_string()
+}
+
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r#"'\''"#))
 }
@@ -767,5 +820,25 @@ mod tests {
             rendered,
             "runner --prompt 'ignore {output_path} and {schema_path}' --out '/tmp/o.txt' --schema '/tmp/s.json'"
         );
+    }
+
+    #[test]
+    fn prefers_structured_stdout_error_over_codex_stdin_stderr() {
+        let stdout = r#"{"type":"thread.started","thread_id":"th_1"}
+{"type":"error","message":"The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account."}
+{"type":"turn.failed","error":{"message":"The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account."}}"#;
+        let stderr = "Reading additional input from stdin...\n";
+        let detail = extract_exec_failure_detail(stdout, stderr);
+        assert!(detail.contains("not supported"));
+        assert!(!detail.contains("Reading additional input from stdin"));
+    }
+
+    #[test]
+    fn claude_args_include_verbose_and_omit_empty_model() {
+        let settings = Settings::from_env_map(&HashMap::new());
+        let req = LlmRequest::text("hello", Some(String::new()));
+        let args = build_claude_args(&settings, &req).unwrap();
+        assert!(args.contains(&"--verbose".to_string()));
+        assert!(!args.contains(&"--model".to_string()));
     }
 }

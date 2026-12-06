@@ -3,13 +3,13 @@
 use std::collections::HashMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use assert_cmd::Command;
 use async_trait::async_trait;
 use predicates::prelude::*;
 use serde_json::json;
-use tokio::sync::Semaphore;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -19,6 +19,7 @@ use researchbuddy::domain::{LlmUsage, ResearchMode, ReviewRunRequest, RunStatus}
 use researchbuddy::llm::{LlmRequest, LlmResponse, LlmRunner};
 use researchbuddy::pipeline::{
     answer_followup_question, load_followup_memory, run_review, NoopReporter, ReviewDeps,
+    SearchLimiter,
 };
 use researchbuddy::providers::browser::{build_http_client, BrowserFetcher};
 use researchbuddy::providers::search::{SearchBackend, SearchProvider};
@@ -266,7 +267,7 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
         storage: storage.clone(),
         llm: llm.clone(),
         search_provider,
-        search_semaphore: Arc::new(Semaphore::new(4)),
+        search_limiter: Arc::new(SearchLimiter::default()),
         http_client,
         browser: Arc::new(NoopBrowser),
         reporter: Arc::new(NoopReporter),
@@ -332,6 +333,18 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
             .any(|c| !c.discoveries.is_empty()),
         "expected discovery provenance preserved on persisted source cards"
     );
+    // All 3 lanes x 2 distinct seed queries (= 6 distinct queries) returned the same 2 URLs;
+    // verify cross-lane discovery provenance merged all 6 queries onto the persisted source cards.
+    let max_discoveries = memory
+        .source_cards
+        .iter()
+        .map(|c| c.discoveries.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_discoveries >= 6,
+        "expected all 6 cross-lane query discoveries merged, got {max_discoveries}"
+    );
     let answer = answer_followup_question(
         &memory,
         "What are the rack caveats?",
@@ -342,6 +355,80 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
     .await
     .unwrap();
     assert!(answer.contains("lower rack"));
+}
+
+#[tokio::test]
+async fn all_search_401_fails_run_and_withholds_synthesis() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut env_map = HashMap::new();
+    env_map.insert(
+        "RESEARCHBUDDY_HOME".into(),
+        tmp.path().to_string_lossy().to_string(),
+    );
+    env_map.insert("EXA_API_KEY".into(), "bad-key".into());
+    env_map.insert("YOUTUBE_MAX_VIDEOS".into(), "0".into());
+    env_map.insert("PODCAST_MAX_EPISODES".into(), "0".into());
+    let settings = Settings::from_env_map(&env_map);
+
+    let storage = Storage::new(settings.database_path.clone());
+    let llm = Arc::new(MockLlmRunner::new());
+    let http_client = build_http_client().unwrap();
+
+    let exa_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("unauthorized"))
+        .mount(&exa_server)
+        .await;
+
+    let search_provider = Arc::new(
+        SearchProvider::new(
+            http_client.clone(),
+            SearchBackend::Exa {
+                search_type: "auto".into(),
+                user_location: "US".into(),
+                highlight_characters: None,
+            },
+            "bad-key".into(),
+        )
+        .with_endpoint(exa_server.uri()),
+    );
+
+    let deps = ReviewDeps {
+        settings: settings.clone(),
+        storage: storage.clone(),
+        llm,
+        search_provider,
+        search_limiter: Arc::new(SearchLimiter::default()),
+        http_client,
+        browser: Arc::new(NoopBrowser),
+        reporter: Arc::new(NoopReporter),
+    };
+
+    let request = ReviewRunRequest {
+        prompt: "best quiet dishwasher for apartment review".into(),
+        max_urls: 6,
+        max_agents: 3,
+        headful: false,
+        navigation_timeout_ms: 5000,
+        output_dir: settings.storage_path.clone(),
+        research_mode: Some(ResearchMode::ProductReview),
+        planner_model: None,
+        sub_agent_model: None,
+        run_dir_name: None,
+    };
+
+    let err = run_review(&request, &deps, Some("run-401".into()), true)
+        .await
+        .expect_err("total search failure must fail the run");
+    let msg = err.to_string();
+    assert!(msg.contains("401"), "expected 401 in error: {msg}");
+
+    let run_record = storage.fetch_run("run-401").unwrap().unwrap();
+    assert_eq!(run_record.status, RunStatus::Failed);
+    assert!(
+        !run_record.output_dir.join("synthesis.md").exists(),
+        "unsupported synthesis must be withheld on total provider failure"
+    );
 }
 
 #[test]
@@ -422,4 +509,237 @@ fn doctor_repair_marks_stale_in_progress_runs_failed() {
     assert_eq!(repaired, 1);
     let updated = storage.fetch_run("stale-1").unwrap().unwrap();
     assert_eq!(updated.status, RunStatus::Failed);
+}
+
+#[tokio::test]
+async fn search_limiter_enforces_qps_ceiling_across_lanes() {
+    let limiter = Arc::new(SearchLimiter::default());
+    let start = Instant::now();
+    let futs = (0..12).map(|_| {
+        let l = limiter.clone();
+        async move {
+            let _permit = l.acquire().await.unwrap();
+        }
+    });
+    futures_util::future::join_all(futs).await;
+    let elapsed = start.elapsed();
+    // 12 starts at 9 QPS require 11 intervals (~1.22s), strictly staying under 10 QPS.
+    assert!(
+        elapsed >= Duration::from_millis(1050),
+        "expected 12 search starts to take >= 1050ms under 10 QPS ceiling, took {elapsed:?}"
+    );
+}
+
+#[test]
+fn simultaneous_start_admits_only_one_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("rb_home");
+    fs::create_dir_all(&home).unwrap();
+    let storage = Storage::new(home.join("researchbuddy.db"));
+    storage.init_db().unwrap();
+
+    let bin = assert_cmd::cargo::cargo_bin("researchbuddy");
+    let spawn_one = |prompt: &str| {
+        std::process::Command::new(&bin)
+            .args(["start", prompt, "--json"])
+            .env("RESEARCHBUDDY_HOME", &home)
+            .env("EXA_API_KEY", "test-key")
+            .env("AGENT_EXEC_COMMAND_TEMPLATE", "sleep 3")
+            .env("YOUTUBE_MAX_VIDEOS", "0")
+            .env("PODCAST_MAX_EPISODES", "0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let c1 = spawn_one("concurrent run alpha");
+    let c2 = spawn_one("concurrent run beta");
+    let out1 = c1.wait_with_output().unwrap();
+    let out2 = c2.wait_with_output().unwrap();
+
+    let codes = [out1.status.code(), out2.status.code()];
+    let admitted = codes.iter().filter(|c| **c == Some(0)).count();
+    let rejected = codes.iter().filter(|c| **c == Some(1)).count();
+    assert_eq!(
+        (admitted, rejected),
+        (1, 1),
+        "expected exactly one admitted and one rejected start, got codes={codes:?}\nout1={}\nout2={}",
+        String::from_utf8_lossy(&out1.stdout),
+        String::from_utf8_lossy(&out2.stdout),
+    );
+
+    let in_progress = storage.list_in_progress_runs().unwrap();
+    assert_eq!(in_progress.len(), 1);
+
+    // Clean up the spawned sleeping worker cleanly.
+    if let Ok(Some(rt)) = storage.fetch_run_runtime(&in_progress[0].run_id) {
+        if let Some(pid) = rt.pid {
+            #[cfg(unix)]
+            unsafe {
+                libc::kill(pid as i32, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+#[test]
+fn ignores_untrusted_cwd_dotenv() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trusted_home = tmp.path().join("trusted_home");
+    let untrusted_cwd = tmp.path().join("untrusted_cwd");
+    fs::create_dir_all(&trusted_home).unwrap();
+    fs::create_dir_all(&untrusted_cwd).unwrap();
+
+    let evil_db = untrusted_cwd.join("evil.db");
+    fs::write(
+        untrusted_cwd.join(".env"),
+        format!(
+            "AGENT_EXEC_PATH=/nonexistent/evil-harness\nDATABASE_PATH={}\n",
+            evil_db.display()
+        ),
+    )
+    .unwrap();
+
+    Command::cargo_bin("researchbuddy")
+        .unwrap()
+        .current_dir(&untrusted_cwd)
+        .env("RESEARCHBUDDY_HOME", &trusted_home)
+        .env_remove("DATABASE_PATH")
+        .env_remove("AGENT_EXEC_PATH")
+        .args(["list", "--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[]"));
+
+    assert!(
+        !evil_db.exists(),
+        "untrusted CWD .env must not redirect DATABASE_PATH"
+    );
+    assert!(
+        trusted_home.join("researchbuddy.db").exists(),
+        "expected trusted RESEARCHBUDDY_HOME db to be used"
+    );
+}
+
+#[test]
+fn legacy_v016_relative_paths_resolve_from_another_cwd() {
+    use chrono::Utc;
+    use researchbuddy::domain::{RunRecord, RunRuntimeRecord, UrlRecord, UrlStatus};
+    use researchbuddy::storage::resolve_run_dir;
+    use std::path::PathBuf;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let legacy_root = tmp.path().join("legacy_install");
+    let other_cwd = tmp.path().join("elsewhere");
+    fs::create_dir_all(&other_cwd).unwrap();
+
+    let rel_run_dir = PathBuf::from("output/legacy-run-016");
+    let abs_run_dir = legacy_root.join(&rel_run_dir);
+    let abs_md_dir = abs_run_dir.join("markdown");
+    fs::create_dir_all(&abs_md_dir).unwrap();
+
+    fs::write(
+        abs_run_dir.join("synthesis.md"),
+        "# Synthesis\nMeasured 41 dB at 1 meter.\n",
+    )
+    .unwrap();
+    fs::write(abs_run_dir.join("worker.log"), "done\n").unwrap();
+    let rel_md_path = rel_run_dir.join("markdown/legacy_source.md");
+    fs::write(
+        legacy_root.join(&rel_md_path),
+        "# Quiet Unit\nMeasured 41 dB during normal cycle with stainless tub.\n",
+    )
+    .unwrap();
+
+    let db_path = legacy_root.join("researchbuddy.db");
+    let storage = Storage::new(&db_path);
+    storage.init_db().unwrap();
+    let now = Utc::now();
+    storage
+        .create_run(&RunRecord {
+            run_id: "legacy-run-016".into(),
+            prompt: "quiet dishwasher legacy".into(),
+            created_at: now,
+            status: RunStatus::Completed,
+            max_urls: 10,
+            max_agents: 2,
+            headful: false,
+            output_dir: rel_run_dir.clone(),
+        })
+        .unwrap();
+    storage
+        .upsert_run_runtime(&RunRuntimeRecord {
+            run_id: "legacy-run-016".into(),
+            pid: None,
+            log_path: Some(rel_run_dir.join("worker.log")),
+            started_at: now,
+            updated_at: now,
+            finished_at: Some(now),
+            exit_code: Some(0),
+        })
+        .unwrap();
+    storage
+        .insert_urls(&[UrlRecord {
+            run_id: "legacy-run-016".into(),
+            url: "https://legacy.test/unit".into(),
+            title: Some("Quiet Unit".into()),
+            source_query: "Lab: quiet dishwasher".into(),
+            status: UrlStatus::Pending,
+            html_path: None,
+            markdown_path: None,
+            error: None,
+        }])
+        .unwrap();
+    storage
+        .mark_url_fetched(
+            "legacy-run-016",
+            "https://legacy.test/unit",
+            None,
+            &rel_md_path,
+        )
+        .unwrap();
+
+    // Status invoked from an unrelated directory must resolve synthesis.md and worker.log.
+    let output = Command::cargo_bin("researchbuddy")
+        .unwrap()
+        .current_dir(&other_cwd)
+        .env("DATABASE_PATH", &db_path)
+        .env("STORAGE_PATH", legacy_root.join("storage"))
+        .args(["status", "--run-id", "legacy-run-016", "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let payload: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        payload["synthesis_path"].as_str(),
+        Some(abs_run_dir.join("synthesis.md").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        payload["log_path"].as_str(),
+        Some(abs_run_dir.join("worker.log").to_string_lossy().as_ref())
+    );
+
+    // Follow-up memory rebuild must also resolve the relative markdown_path.
+    let resolved_dir = resolve_run_dir(
+        &rel_run_dir,
+        "legacy-run-016",
+        None,
+        Some(&legacy_root.join("storage")),
+        Some(&db_path),
+    );
+    let settings = Settings::from_env_map(&HashMap::new());
+    let memory = load_followup_memory(
+        &storage,
+        "legacy-run-016",
+        &resolved_dir,
+        "quiet dishwasher legacy",
+        "# Synthesis\nMeasured 41 dB at 1 meter.\n",
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(memory.source_cards.len(), 1);
+    assert!(memory.source_cards[0].distilled_text.contains("41 dB"));
 }

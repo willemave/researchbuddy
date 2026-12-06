@@ -94,20 +94,106 @@ pub fn resolve_run_dir(
     stored_output_dir: &Path,
     run_id: &str,
     override_output_dir: Option<&Path>,
+    storage_base_dir: Option<&Path>,
+    db_path: Option<&Path>,
 ) -> PathBuf {
-    let Some(override_dir) = override_output_dir else {
-        return stored_output_dir.to_path_buf();
-    };
     let stored_name = stored_output_dir
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(run_id);
-    if let Some(override_name) = override_dir.file_name().and_then(|n| n.to_str()) {
-        if override_name == run_id || override_name == stored_name {
-            return override_dir.to_path_buf();
+
+    if let Some(override_dir) = override_output_dir {
+        if let Some(override_name) = override_dir.file_name().and_then(|n| n.to_str()) {
+            if override_name == run_id || override_name == stored_name {
+                return override_dir.to_path_buf();
+            }
+        }
+        return override_dir.join(stored_name);
+    }
+
+    if stored_output_dir.exists() {
+        return stored_output_dir.to_path_buf();
+    }
+
+    let db_dir = db_path
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty());
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if stored_output_dir.is_relative() {
+        if let Some(dir) = db_dir {
+            candidates.push(dir.join(stored_output_dir));
+        }
+        if let Some(base) = storage_base_dir {
+            if let Some(parent) = base.parent().filter(|p| !p.as_os_str().is_empty()) {
+                candidates.push(parent.join(stored_output_dir));
+            }
+            candidates.push(base.join(stored_output_dir));
         }
     }
-    override_dir.join(stored_name)
+    if let Some(base) = storage_base_dir {
+        candidates.push(base.join(stored_name));
+        if stored_name != run_id {
+            candidates.push(base.join(run_id));
+        }
+    }
+    if let Some(dir) = db_dir {
+        candidates.push(dir.join(stored_name));
+        candidates.push(dir.join("storage").join(stored_name));
+    }
+
+    for candidate in candidates {
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+
+    if stored_output_dir.is_relative() {
+        if let Some(dir) = db_dir {
+            return dir.join(stored_output_dir);
+        }
+    }
+    stored_output_dir.to_path_buf()
+}
+
+/// Resolve a stored artifact path (such as `markdown_path` or `log_path`), supporting
+/// legacy v0.1.6 relative paths even when invoked from a different working directory.
+pub fn resolve_stored_artifact_path(
+    stored: &Path,
+    run_dir: &Path,
+    subdir: Option<&str>,
+    db_path: Option<&Path>,
+) -> Option<PathBuf> {
+    if stored.exists() {
+        return Some(stored.to_path_buf());
+    }
+    if stored.is_relative() {
+        if let Some(db_dir) = db_path
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let candidate = db_dir.join(stored);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        if let Some(parent) = run_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let candidate = parent.join(stored);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(name) = stored.file_name() {
+        let candidate = match subdir {
+            Some(sub) => run_dir.join(sub).join(name),
+            None => run_dir.join(name),
+        };
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 pub fn slugify(value: &str) -> String {

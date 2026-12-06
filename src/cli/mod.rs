@@ -41,7 +41,9 @@ use crate::providers::media::{
     podcast::{extract_podcast_transcript, is_transcribable_podcast_url},
     youtube::{extract_youtube_transcript, is_youtube_url},
 };
-use crate::storage::{build_run_paths, resolve_run_dir, Storage};
+use crate::storage::{
+    build_run_dir_name, build_run_paths, resolve_run_dir, resolve_stored_artifact_path, Storage,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -398,8 +400,8 @@ async fn dispatch(command: Commands, settings: Settings) -> Result<i32> {
         Commands::Run(args) => handle_foreground_run(args, settings).await,
         Commands::Worker(args) => handle_worker(args, settings).await,
         Commands::List(args) => handle_list(args, &storage),
-        Commands::Status(args) => handle_status(args, &storage),
-        Commands::Watch(args) => handle_watch(args, &storage).await,
+        Commands::Status(args) => handle_status(args, &settings, &storage),
+        Commands::Watch(args) => handle_watch(args, &settings, &storage).await,
         Commands::Doctor(args) => handle_doctor(args, &settings, &storage),
         Commands::Followup(args) => handle_followup(args, &settings, &storage).await,
         Commands::Skills(cmd) => match cmd.command {
@@ -420,28 +422,13 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
     )?;
     storage.init_db()?;
 
-    if let Some((live_id, pid)) = find_live_run(storage)? {
-        println!(
-            "Run already in progress: {live_id} (pid {pid}). Use `researchbuddy status` or `researchbuddy watch`."
-        );
-        return Ok(1);
-    }
-
     let mut request = build_run_request(&prompt, &args, settings);
     let run_id = Uuid::new_v4().simple().to_string();
     let created_at = Utc::now();
-    let run_paths = build_run_paths(
-        &request.output_dir,
-        &run_id,
-        Some(&request.prompt),
-        Some(created_at),
-        None,
-    )?;
-    request.run_dir_name = run_paths
-        .run
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(ToOwned::to_owned);
+    let run_dir_name = build_run_dir_name(&request.prompt, &run_id, created_at);
+    let run_dir = request.output_dir.join(&run_dir_name);
+    let log_path = run_dir.join("worker.log");
+    request.run_dir_name = Some(run_dir_name);
 
     let run_record = RunRecord {
         run_id: run_id.clone(),
@@ -451,16 +438,51 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
         max_urls: request.max_urls,
         max_agents: request.max_agents,
         headful: request.headful,
-        output_dir: run_paths.run.clone(),
+        output_dir: run_dir.clone(),
     };
-    storage.create_run(&run_record)?;
-    storage.set_current_run_id(&run_id, "default")?;
+    let initial_runtime = RunRuntimeRecord {
+        run_id: run_id.clone(),
+        pid: Some(std::process::id()),
+        log_path: Some(log_path.clone()),
+        started_at: created_at,
+        updated_at: created_at,
+        finished_at: None,
+        exit_code: None,
+    };
 
-    let request_file = run_paths.run.join("request.json");
-    fs::write(&request_file, serde_json::to_string_pretty(&request)?)?;
-    let log_path = run_paths.run.join("worker.log");
-    let pid = spawn_worker(&run_id, &request_file, &log_path)?;
-    record_runtime_start(storage, &run_id, Some(pid), &log_path)?;
+    if let Some((live_id, pid)) =
+        storage.admit_start_run(&run_record, &initial_runtime, "default", pid_is_running)?
+    {
+        println!(
+            "Run already in progress: {live_id} (pid {pid}). Use `researchbuddy status` or `researchbuddy watch`."
+        );
+        return Ok(1);
+    }
+
+    let launch_res: Result<(PathBuf, PathBuf, u32)> = (|| {
+        let run_paths = build_run_paths(
+            &request.output_dir,
+            &run_id,
+            Some(&request.prompt),
+            Some(created_at),
+            request.run_dir_name.as_deref(),
+        )?;
+        let request_file = run_paths.run.join("request.json");
+        fs::write(&request_file, serde_json::to_string_pretty(&request)?)?;
+        let worker_log = run_paths.run.join("worker.log");
+        let pid = spawn_worker(&run_id, &request_file, &worker_log)?;
+        record_runtime_start(storage, &run_id, Some(pid), &worker_log)?;
+        Ok((run_paths.run, worker_log, pid))
+    })();
+
+    let (actual_run_dir, actual_log_path, pid) = match launch_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = storage.update_run_status(&run_id, RunStatus::Failed);
+            let _ = storage.finish_run_runtime(&run_id, 1);
+            return Err(err);
+        }
+    };
 
     let status_cmd = format!("researchbuddy status --run-id {run_id}");
     let watch_cmd = format!("researchbuddy watch --run-id {run_id}");
@@ -471,8 +493,8 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
             "pid": pid,
             "prompt": request.prompt,
             "status": run_record.status.as_str(),
-            "output_dir": run_paths.run.display().to_string(),
-            "log_path": log_path.display().to_string(),
+            "output_dir": actual_run_dir.display().to_string(),
+            "log_path": actual_log_path.display().to_string(),
             "status_command": status_cmd,
             "watch_command": watch_cmd,
         });
@@ -486,7 +508,7 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
     println!("Prompt: {}", truncate_text(&request.prompt, 120));
     println!("Status: {status_cmd}");
     println!("Watch: {watch_cmd}");
-    println!("Log: {}", log_path.display());
+    println!("Log: {}", actual_log_path.display());
     Ok(0)
 }
 
@@ -591,12 +613,14 @@ fn handle_list(args: ListArgs, storage: &Storage) -> Result<i32> {
     Ok(0)
 }
 
-fn handle_status(args: StatusArgs, storage: &Storage) -> Result<i32> {
+fn handle_status(args: StatusArgs, settings: &Settings, storage: &Storage) -> Result<i32> {
     let Some(run_id) = resolve_run_id(storage, args.run_id.as_deref())? else {
         println!("No current run. Start one with `researchbuddy start \"research prompt\"`.");
         return Ok(1);
     };
-    let Some(payload) = build_status_payload(storage, &run_id, args.output_dir.as_deref())? else {
+    let Some(payload) =
+        build_status_payload(storage, settings, &run_id, args.output_dir.as_deref())?
+    else {
         println!("Run not found: {run_id}");
         return Ok(1);
     };
@@ -608,7 +632,7 @@ fn handle_status(args: StatusArgs, storage: &Storage) -> Result<i32> {
     Ok(0)
 }
 
-async fn handle_watch(args: WatchArgs, storage: &Storage) -> Result<i32> {
+async fn handle_watch(args: WatchArgs, settings: &Settings, storage: &Storage) -> Result<i32> {
     let Some(run_id) = resolve_run_id(storage, args.run_id.as_deref())? else {
         println!("No current run. Start one with `researchbuddy start \"research prompt\"`.");
         return Ok(1);
@@ -625,7 +649,8 @@ async fn handle_watch(args: WatchArgs, storage: &Storage) -> Result<i32> {
     let mut printed_initial = false;
 
     loop {
-        let Some(payload) = build_status_payload(storage, &run_id, args.output_dir.as_deref())?
+        let Some(payload) =
+            build_status_payload(storage, settings, &run_id, args.output_dir.as_deref())?
         else {
             println!("Run not found: {run_id}");
             return Ok(1);
@@ -734,7 +759,13 @@ async fn handle_followup(
         println!("Run not found: {run_id}");
         return Ok(1);
     };
-    let run_dir = resolve_run_dir(&run_record.output_dir, &run_id, args.output_dir.as_deref());
+    let run_dir = resolve_run_dir(
+        &run_record.output_dir,
+        &run_id,
+        args.output_dir.as_deref(),
+        Some(&settings.storage_path),
+        Some(storage.db_path()),
+    );
     let synthesis_path = run_dir.join("synthesis.md");
     if !synthesis_path.exists() {
         println!("Synthesis not found: {}", synthesis_path.display());
@@ -979,19 +1010,6 @@ fn resolve_text_input(
     Ok(cleaned)
 }
 
-fn find_live_run(storage: &Storage) -> Result<Option<(String, u32)>> {
-    for run in storage.list_in_progress_runs()? {
-        if let Some(rt) = storage.fetch_run_runtime(&run.run_id)? {
-            if let Some(pid) = rt.pid {
-                if pid_is_running(pid) {
-                    return Ok(Some((run.run_id, pid)));
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
 fn resolve_run_id(storage: &Storage, explicit: Option<&str>) -> Result<Option<String>> {
     if let Some(id) = explicit.filter(|s| !s.trim().is_empty()) {
         return Ok(Some(id.to_string()));
@@ -1059,6 +1077,7 @@ fn spawn_worker(run_id: &str, request_file: &Path, log_path: &Path) -> Result<u3
 
 fn build_status_payload(
     storage: &Storage,
+    settings: &Settings,
     run_id: &str,
     override_dir: Option<&Path>,
 ) -> Result<Option<serde_json::Value>> {
@@ -1066,14 +1085,21 @@ fn build_status_payload(
     let Some(run) = storage.fetch_run(run_id)? else {
         return Ok(None);
     };
-    let run_dir = resolve_run_dir(&run.output_dir, run_id, override_dir);
+    let run_dir = resolve_run_dir(
+        &run.output_dir,
+        run_id,
+        override_dir,
+        Some(&settings.storage_path),
+        Some(storage.db_path()),
+    );
     let runtime = storage.fetch_run_runtime(run_id)?;
     let (total, fetched, failed) = storage.fetch_run_stats(run_id)?;
     let pid = runtime.as_ref().and_then(|r| r.pid);
     let is_running = pid.is_some_and(pid_is_running);
     let log_path = runtime
         .as_ref()
-        .and_then(|r| r.log_path.clone())
+        .and_then(|r| r.log_path.as_deref())
+        .and_then(|p| resolve_stored_artifact_path(p, &run_dir, None, Some(storage.db_path())))
         .unwrap_or_else(|| run_dir.join("worker.log"));
     let synthesis_path = run_dir.join("synthesis.md");
 

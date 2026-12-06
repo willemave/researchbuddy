@@ -124,10 +124,7 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        let env_map = build_layered_env(
-            dirs::home_dir().as_deref(),
-            std::env::current_dir().ok().as_deref(),
-        );
+        let env_map = build_layered_env(dirs::home_dir().as_deref());
         Self::from_env_map(&env_map)
     }
 
@@ -153,7 +150,9 @@ impl Settings {
         let tavily_api_key = get_str(env, "TAVILY_API_KEY").unwrap_or_default();
         let firecrawl_api_key = get_str(env, "FIRECRAWL_API_KEY").unwrap_or_default();
 
-        let default_model = get_str(env, "DEFAULT_MODEL").unwrap_or_else(|| "gpt-5.4".to_string());
+        // Empty default_model defers model selection to the installed local harness
+        // (codex / claude / amp) unless explicitly configured by env or CLI flags.
+        let default_model = get_str(env, "DEFAULT_MODEL").unwrap_or_default();
 
         Self {
             app_name: APP_NAME.to_string(),
@@ -377,16 +376,12 @@ impl Settings {
     }
 }
 
-/// Build layered environment map: process env > Hermes/OpenClaw agent config > local `.env`.
-pub fn build_layered_env(home_dir: Option<&Path>, cwd: Option<&Path>) -> HashMap<String, String> {
+/// Build layered environment map: process env > trusted ResearchBuddy `.env` > Hermes/OpenClaw search config.
+///
+/// Untrusted `.env` files in the caller's current working directory are never loaded.
+pub fn build_layered_env(home_dir: Option<&Path>) -> HashMap<String, String> {
     let mut env: HashMap<String, String> = std::env::vars().collect();
 
-    if let Some(home) = home_dir {
-        load_agent_search_env(home, &mut env);
-    }
-    if let Some(dir) = cwd {
-        load_dotenv_if_exists(&dir.join(".env"), &mut env);
-    }
     let home_env = env
         .get("RESEARCHBUDDY_HOME")
         .map(|v| v.trim())
@@ -395,6 +390,13 @@ pub fn build_layered_env(home_dir: Option<&Path>, cwd: Option<&Path>) -> HashMap
         .or_else(|| home_dir.map(|h| h.join(".researchbuddy").join(".env")));
     if let Some(path) = home_env {
         load_dotenv_if_exists(&path, &mut env);
+    }
+    if let Some(home) = home_dir {
+        load_dotenv_if_exists(
+            &home.join(".config").join("researchbuddy").join(".env"),
+            &mut env,
+        );
+        load_agent_search_env(home, &mut env);
     }
 
     env

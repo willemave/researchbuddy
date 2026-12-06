@@ -1,14 +1,16 @@
 //! Concurrent multi-lane review workflow orchestration.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use chrono::Utc;
 use futures_util::future::join_all;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -40,7 +42,7 @@ use crate::providers::media::{
     youtube::transcribe_youtube_videos_with_timeout,
 };
 use crate::providers::search::{SearchPage, SearchProvider};
-use crate::retrieval::{expand_queries, reconcile};
+use crate::retrieval::{canonical_url, expand_queries, reconcile, Discovery};
 use crate::storage::{build_run_paths, find_url_artifact, slugify, url_to_filename, Storage};
 use crate::text::{
     build_source_card, clip_chars, html_to_markdown, resolve_research_profile, shape_query,
@@ -49,18 +51,119 @@ use crate::text::{
 
 const THIN_MARKDOWN_THRESHOLD_CHARS: usize = 300;
 
+#[derive(Default)]
+struct SharedSearchState {
+    seen_urls: Mutex<HashSet<String>>,
+    discoveries_by_url: Mutex<HashMap<String, Vec<Discovery>>>,
+    search_errors: Mutex<Vec<String>>,
+    search_successes: AtomicUsize,
+}
+
+impl SharedSearchState {
+    fn record_error(&self, err: String) {
+        self.search_errors
+            .lock()
+            .expect("search_errors lock poisoned")
+            .push(err);
+    }
+
+    fn record_success(&self) {
+        self.search_successes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_discoveries(&self, pages: &[SearchPage]) {
+        let all_ranked = reconcile(pages, &HashSet::new(), usize::MAX);
+        let mut ledger = self
+            .discoveries_by_url
+            .lock()
+            .expect("discoveries_by_url lock poisoned");
+        for ranked in all_ranked {
+            let entry = ledger.entry(ranked.canonical_url).or_default();
+            for disc in ranked.discoveries {
+                let already_present = entry
+                    .iter()
+                    .any(|d| d.provider == disc.provider && d.query == disc.query);
+                if !already_present {
+                    entry.push(disc);
+                }
+            }
+        }
+    }
+
+    fn discoveries_for(&self, url: &str) -> Vec<Discovery> {
+        let key = canonical_url(url).unwrap_or_else(|| url.to_string());
+        self.discoveries_by_url
+            .lock()
+            .expect("discoveries_by_url lock poisoned")
+            .get(&key)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
 pub struct ReviewDeps {
     pub settings: Settings,
     pub storage: Storage,
     pub llm: Arc<dyn LlmRunner>,
     pub search_provider: Arc<SearchProvider>,
-    pub search_semaphore: Arc<Semaphore>,
+    pub search_limiter: Arc<SearchLimiter>,
     pub http_client: reqwest::Client,
     pub browser: Arc<dyn BrowserFetcher>,
     pub reporter: Arc<dyn RunReporter>,
 }
 
-const MAX_CONCURRENT_SEARCH_REQUESTS: usize = 6;
+pub const MAX_CONCURRENT_SEARCH_REQUESTS: usize = 6;
+/// Pacing target below Exa Starter's 10 QPS limit so OS timer jitter cannot breach 10/s.
+pub const DEFAULT_MAX_SEARCH_QPS: f64 = 9.0;
+
+/// Enforces both max concurrent in-flight search calls and a strict QPS ceiling across lanes.
+pub struct SearchLimiter {
+    semaphore: Arc<Semaphore>,
+    min_interval: Duration,
+    next_slot: Mutex<Option<Instant>>,
+}
+
+impl SearchLimiter {
+    pub fn new(max_concurrent: usize, max_qps: f64) -> Self {
+        let min_interval = if max_qps > 0.0 && max_qps.is_finite() {
+            Duration::from_secs_f64(1.0 / max_qps)
+        } else {
+            Duration::ZERO
+        };
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
+            min_interval,
+            next_slot: Mutex::new(None),
+        }
+    }
+
+    pub async fn acquire(&self) -> Option<OwnedSemaphorePermit> {
+        let permit = self.semaphore.clone().acquire_owned().await.ok()?;
+        if !self.min_interval.is_zero() {
+            let sleep_until = {
+                let mut next = self.next_slot.lock().expect("search_limiter lock poisoned");
+                let now = Instant::now();
+                let slot = match *next {
+                    Some(t) if t > now => t,
+                    _ => now,
+                };
+                *next = Some(slot + self.min_interval);
+                slot
+            };
+            let now = Instant::now();
+            if sleep_until > now {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(sleep_until)).await;
+            }
+        }
+        Some(permit)
+    }
+}
+
+impl Default for SearchLimiter {
+    fn default() -> Self {
+        Self::new(MAX_CONCURRENT_SEARCH_REQUESTS, DEFAULT_MAX_SEARCH_QPS)
+    }
+}
 
 impl ReviewDeps {
     pub fn from_settings(
@@ -81,7 +184,7 @@ impl ReviewDeps {
             storage,
             llm,
             search_provider,
-            search_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_SEARCH_REQUESTS)),
+            search_limiter: Arc::new(SearchLimiter::default()),
             http_client,
             browser,
             reporter,
@@ -242,9 +345,9 @@ async fn execute_review_pipeline(
         );
     }
 
-    // Run all lanes concurrently while sharing `seen_urls` so two lanes never crawl
-    // the same URL or race on the same HTML/Markdown artifact path.
-    let shared_seen_urls = Arc::new(Mutex::new(HashSet::new()));
+    // Run all lanes concurrently while sharing search state so two lanes never crawl
+    // the same URL, while still merging every cross-lane discovery by canonical URL.
+    let shared_state = Arc::new(SharedSearchState::default());
     let lane_futs =
         lanes
             .into_iter()
@@ -254,7 +357,7 @@ async fn execute_review_pipeline(
                     run_id,
                     lane,
                     search_budget,
-                    shared_seen_urls.clone(),
+                    shared_state.clone(),
                     request,
                     run_paths,
                     profile,
@@ -264,7 +367,7 @@ async fn execute_review_pipeline(
             });
     let lane_results = join_all(lane_futs).await;
 
-    // Build source cards once and reuse them for both synthesis and follow-up persistence.
+    // Build source cards once and attach full cross-lane discovery provenance.
     let (lane_packets, all_source_cards) = build_lane_context_packets(
         &request.prompt,
         &lane_results,
@@ -273,6 +376,7 @@ async fn execute_review_pipeline(
         &podcast_transcripts,
         profile,
         &deps.settings,
+        Some(&shared_state),
     );
     let raw_fallback = if lane_packets.is_empty() {
         build_raw_synthesis_context(
@@ -284,6 +388,25 @@ async fn execute_review_pipeline(
     } else {
         String::new()
     };
+
+    if lane_packets.is_empty() && raw_fallback.trim().is_empty() {
+        let errors = shared_state
+            .search_errors
+            .lock()
+            .expect("search_errors lock poisoned");
+        let successes = shared_state.search_successes.load(Ordering::Relaxed);
+        if successes == 0 && !errors.is_empty() {
+            let sample = errors
+                .first()
+                .map(String::as_str)
+                .unwrap_or("unknown error");
+            bail!(
+                "all {} search request(s) failed ({sample}); withholding unsupported synthesis",
+                errors.len()
+            );
+        }
+        bail!("no evidence could be retrieved from search or media sources; withholding unsupported synthesis");
+    }
 
     let synthesis_markdown = run_hierarchical_synthesis(
         &request.prompt,
@@ -320,7 +443,7 @@ async fn run_lane(
     run_id: &str,
     lane: LaneSpec,
     search_query_budget: usize,
-    shared_seen_urls: Arc<Mutex<HashSet<String>>>,
+    shared_state: Arc<SharedSearchState>,
     request: &ReviewRunRequest,
     run_paths: &RunPaths,
     profile: &ResearchProfile,
@@ -354,7 +477,7 @@ async fn run_lane(
         &lane,
         &seed_queries,
         seed_budget,
-        &shared_seen_urls,
+        &shared_state,
         profile,
         deps,
         usage_tracker,
@@ -443,7 +566,7 @@ async fn run_lane(
             &lane,
             &ref_queries,
             budget_remaining,
-            &shared_seen_urls,
+            &shared_state,
             profile,
             deps,
             usage_tracker,
@@ -501,7 +624,7 @@ async fn collect_urls_for_queries(
     lane: &LaneSpec,
     queries: &[SearchQuery],
     budget: usize,
-    shared_seen_urls: &Arc<Mutex<HashSet<String>>>,
+    shared_state: &SharedSearchState,
     profile: &ResearchProfile,
     deps: &ReviewDeps,
     usage_tracker: &UsageTracker,
@@ -543,14 +666,14 @@ async fn collect_urls_for_queries(
     // Cost-efficient per-query result count: defaults to 10 (Exa's $0.007 flat tier).
     let per_query_results = search_result_request_size(budget, &deps.settings);
 
-    // Execute queries concurrently under the shared search semaphore while preserving
-    // planner order so `retrieval::reconcile` tie-breaking is deterministic.
+    // Execute queries concurrently under the shared search concurrency + QPS limiter while
+    // preserving planner order so `retrieval::reconcile` tie-breaking is deterministic.
     let futs = expanded.iter().map(|q| {
         let provider = deps.search_provider.clone();
-        let sem = deps.search_semaphore.clone();
+        let limiter = deps.search_limiter.clone();
         let query_str = q.clone();
         async move {
-            let _permit = sem.acquire_owned().await;
+            let _permit = limiter.acquire().await;
             debug!("Search ({}): {}", lane.name, query_str);
             provider.search(&query_str, per_query_results).await
         }
@@ -561,18 +684,28 @@ async fn collect_urls_for_queries(
     for res in responses {
         match res {
             Ok(page) => {
+                shared_state.record_success();
                 usage_tracker.add_search(&page);
                 pages.push(page);
             }
             Err(err) => {
                 warn!("Search query failed in lane {}: {err}", lane.name);
+                shared_state.record_error(err.to_string());
             }
         }
     }
 
     let queries_executed = expanded.len();
+    // Record every cross-lane discovery by canonical URL BEFORE applying crawl exclusions.
+    if !pages.is_empty() {
+        shared_state.record_discoveries(&pages);
+    }
+
     let reconciled = {
-        let mut seen = shared_seen_urls.lock().expect("seen_urls lock poisoned");
+        let mut seen = shared_state
+            .seen_urls
+            .lock()
+            .expect("seen_urls lock poisoned");
         let chosen = reconcile(&pages, &seen, budget);
         for ranked in &chosen {
             seen.insert(ranked.canonical_url.clone());
@@ -915,7 +1048,7 @@ async fn collect_podcast_transcripts(
         return Vec::new();
     }
     let query = build_media_query(prompt, profile, "podcast");
-    let _permit = deps.search_semaphore.acquire().await.ok();
+    let _permit = deps.search_limiter.acquire().await;
     let page = match deps
         .search_provider
         .search(
@@ -1220,7 +1353,7 @@ fn build_raw_synthesis_context(
 ) -> String {
     let mut parts = Vec::new();
     for lane in lane_results {
-        parts.push(format!("# Lane: {}\n{}\n", lane.lane_name, lane.goal));
+        let mut lane_docs = Vec::new();
         for task in &lane.url_tasks {
             let Some(path) =
                 find_url_artifact(markdown_dir, &task.url, ".md", task.title.as_deref())
@@ -1233,38 +1366,49 @@ fn build_raw_synthesis_context(
                 continue;
             }
             let title = task.title.as_deref().unwrap_or("(untitled)");
-            parts.push(format!("## {title}\nURL: {}\n\n{trimmed}\n", task.url));
+            lane_docs.push(format!("## {title}\nURL: {}\n\n{trimmed}\n", task.url));
+        }
+        if !lane_docs.is_empty() {
+            parts.push(format!("# Lane: {}\n{}\n", lane.lane_name, lane.goal));
+            parts.extend(lane_docs);
         }
     }
-    if !youtube_transcripts.is_empty() {
+    let yt_docs: Vec<String> = youtube_transcripts
+        .iter()
+        .filter(|v| !v.transcript.trim().is_empty())
+        .map(|v| {
+            format!(
+                "## {}\nURL: {}\n\n{}\n",
+                v.title.as_deref().unwrap_or("(untitled)"),
+                v.url,
+                v.transcript.trim()
+            )
+        })
+        .collect();
+    if !yt_docs.is_empty() {
         parts.push("# Video Transcripts\n".to_string());
-        for v in youtube_transcripts {
-            if !v.transcript.trim().is_empty() {
-                parts.push(format!(
-                    "## {}\nURL: {}\n\n{}\n",
-                    v.title.as_deref().unwrap_or("(untitled)"),
-                    v.url,
-                    v.transcript.trim()
-                ));
-            }
-        }
+        parts.extend(yt_docs);
     }
-    if !podcast_transcripts.is_empty() {
+    let pod_docs: Vec<String> = podcast_transcripts
+        .iter()
+        .filter(|p| !p.transcript.trim().is_empty())
+        .map(|p| {
+            format!(
+                "## {}\nURL: {}\n\n{}\n",
+                p.title.as_deref().unwrap_or("(untitled)"),
+                p.url,
+                p.transcript.trim()
+            )
+        })
+        .collect();
+    if !pod_docs.is_empty() {
         parts.push("# Podcast Transcripts\n".to_string());
-        for p in podcast_transcripts {
-            if !p.transcript.trim().is_empty() {
-                parts.push(format!(
-                    "## {}\nURL: {}\n\n{}\n",
-                    p.title.as_deref().unwrap_or("(untitled)"),
-                    p.url,
-                    p.transcript.trim()
-                ));
-            }
-        }
+        parts.extend(pod_docs);
     }
     parts.join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_lane_context_packets(
     prompt: &str,
     lane_results: &[LaneResult],
@@ -1273,6 +1417,7 @@ fn build_lane_context_packets(
     podcast_transcripts: &[PodcastTranscript],
     profile: &ResearchProfile,
     settings: &Settings,
+    shared_state: Option<&SharedSearchState>,
 ) -> (Vec<LaneContextPacket>, Vec<SourceCard>) {
     let mut packets = Vec::new();
     let mut all_cards = Vec::new();
@@ -1284,6 +1429,7 @@ fn build_lane_context_packets(
             markdown_dir,
             &lane.url_tasks,
             settings.evidence_max_chars,
+            shared_state,
         );
         all_cards.extend(cards.iter().cloned());
         let packed = pack_source_cards(
@@ -1399,6 +1545,7 @@ fn build_source_cards_for_lane(
     markdown_dir: &Path,
     url_tasks: &[UrlTask],
     evidence_max_chars: usize,
+    shared_state: Option<&SharedSearchState>,
 ) -> Vec<SourceCard> {
     url_tasks
         .iter()
@@ -1415,7 +1562,11 @@ fn build_source_cards_for_lane(
                 Some(&task.source_query),
                 evidence_max_chars,
             )?;
-            card.discoveries = task.discoveries.clone();
+            let merged = shared_state
+                .map(|st| st.discoveries_for(&task.url))
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| task.discoveries.clone());
+            card.discoveries = merged;
             Some(card)
         })
         .collect()
@@ -1573,6 +1724,7 @@ mod tests {
             &[],
             &profile,
             &settings,
+            None,
         );
         persist_followup_artifacts(
             tmp.path(),

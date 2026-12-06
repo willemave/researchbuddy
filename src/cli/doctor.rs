@@ -53,7 +53,7 @@ pub fn run_setup_repairs(settings: &Settings, storage: &Storage) -> (Vec<DoctorC
         actions.push(DoctorCheck {
             name: "search config".into(),
             ok: false,
-            detail: "no configured provider key available (set local .env, process env, ~/.hermes/.env, ~/.openclaw/.env, or ~/.openclaw/openclaw.json)".into(),
+            detail: "no configured provider key available (set ~/.researchbuddy/.env, process env, ~/.hermes/.env, ~/.openclaw/.env, or ~/.openclaw/openclaw.json)".into(),
         });
     } else {
         actions.push(DoctorCheck {

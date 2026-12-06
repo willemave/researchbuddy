@@ -39,6 +39,10 @@ pub struct RankedHit {
     pub fusion_score: f64,
 }
 
+pub fn canonical_url(url: &str) -> Option<String> {
+    canonical(url).map(|(key, _)| key)
+}
+
 fn canonical(url: &str) -> Option<(String, String)> {
     let mut parsed = Url::parse(url).ok()?;
     if !matches!(parsed.scheme(), "https" | "http") {
