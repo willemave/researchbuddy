@@ -79,6 +79,9 @@ pub struct Settings {
     pub refinement_rounds: usize,
 
     // Reddit
+    pub reddit_search_enabled: bool,
+    pub reddit_client_id: Option<String>,
+    pub reddit_client_secret: Option<String>,
     pub reddit_user_agent: String,
     pub reddit_post_limit: usize,
     pub reddit_comment_limit: usize,
@@ -259,6 +262,9 @@ impl Settings {
             seed_query_budget_ratio: get_f64(env, "SEED_QUERY_BUDGET_RATIO", 0.4, 0.1, 0.9),
             refinement_rounds: get_usize(env, "REFINEMENT_ROUNDS", 3, 1, 6),
 
+            reddit_search_enabled: get_bool(env, "REDDIT_SEARCH_ENABLED", true),
+            reddit_client_id: get_str(env, "REDDIT_CLIENT_ID"),
+            reddit_client_secret: get_str(env, "REDDIT_CLIENT_SECRET"),
             reddit_user_agent: get_str(env, "REDDIT_USER_AGENT")
                 .unwrap_or_else(|| "researchbuddy/0.2".to_string()),
             reddit_post_limit: get_usize(env, "REDDIT_POST_LIMIT", 10, 1, 50),

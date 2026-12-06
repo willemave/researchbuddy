@@ -39,6 +39,7 @@ use crate::providers::browser::{
 use crate::providers::media::{
     fetch_custom_content,
     podcast::{select_podcast_episodes, transcribe_podcast_episodes_with_timeout},
+    reddit::{reddit_search_available, search_reddit_pages},
     youtube::transcribe_youtube_videos_with_timeout,
 };
 use crate::providers::search::{SearchPage, SearchProvider};
@@ -347,24 +348,29 @@ async fn execute_review_pipeline(
 
     // Run all lanes concurrently while sharing search state so two lanes never crawl
     // the same URL, while still merging every cross-lane discovery by canonical URL.
+    let any_lane_targets_reddit = lanes
+        .iter()
+        .any(|l| lane_targets_reddit(l, &l.seed_queries));
     let shared_state = Arc::new(SharedSearchState::default());
-    let lane_futs =
-        lanes
-            .into_iter()
-            .zip(search_budgets.into_iter())
-            .map(|(lane, search_budget)| {
-                run_lane(
-                    run_id,
-                    lane,
-                    search_budget,
-                    shared_state.clone(),
-                    request,
-                    run_paths,
-                    profile,
-                    deps,
-                    usage_tracker,
-                )
-            });
+    let lane_futs = lanes
+        .into_iter()
+        .zip(search_budgets.into_iter())
+        .enumerate()
+        .map(|(idx, (lane, search_budget))| {
+            let reddit_fallback = !any_lane_targets_reddit && idx == 0;
+            run_lane(
+                run_id,
+                lane,
+                search_budget,
+                reddit_fallback,
+                shared_state.clone(),
+                request,
+                run_paths,
+                profile,
+                deps,
+                usage_tracker,
+            )
+        });
     let lane_results = join_all(lane_futs).await;
 
     // Build source cards once and attach full cross-lane discovery provenance.
@@ -443,6 +449,7 @@ async fn run_lane(
     run_id: &str,
     lane: LaneSpec,
     search_query_budget: usize,
+    reddit_fallback: bool,
     shared_state: Arc<SharedSearchState>,
     request: &ReviewRunRequest,
     run_paths: &RunPaths,
@@ -482,6 +489,7 @@ async fn run_lane(
         deps,
         usage_tracker,
         true,
+        reddit_fallback,
     )
     .await;
     remaining_search_queries = remaining_search_queries.saturating_sub(queries_used);
@@ -571,6 +579,7 @@ async fn run_lane(
             deps,
             usage_tracker,
             false,
+            false,
         )
         .await;
         remaining_search_queries = remaining_search_queries.saturating_sub(used);
@@ -629,6 +638,7 @@ async fn collect_urls_for_queries(
     deps: &ReviewDeps,
     usage_tracker: &UsageTracker,
     apply_broad_shaping: bool,
+    reddit_fallback: bool,
 ) -> (Vec<UrlTask>, usize) {
     if budget == 0 || queries.is_empty() {
         return (Vec::new(), 0);
@@ -666,6 +676,30 @@ async fn collect_urls_for_queries(
     // Cost-efficient per-query result count: defaults to 10 (Exa's $0.007 flat tier).
     let per_query_results = search_result_request_size(budget, &deps.settings);
 
+    // Run native Reddit search in parallel whenever this lane targets Reddit (or on the
+    // first lane's seed pass as a fallback), since Exa's index does not cover reddit.com.
+    let reddit_queries: Vec<String> = if reddit_search_available(&deps.settings) {
+        if lane_targets_reddit(lane, queries) {
+            queries
+                .iter()
+                .take(3)
+                .map(|q| q.query.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else if reddit_fallback && apply_broad_shaping {
+            queries
+                .iter()
+                .take(1)
+                .map(|q| q.query.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     // Execute queries concurrently under the shared search concurrency + QPS limiter while
     // preserving planner order so `retrieval::reconcile` tie-breaking is deterministic.
     let futs = expanded.iter().map(|q| {
@@ -678,9 +712,18 @@ async fn collect_urls_for_queries(
             provider.search(&query_str, per_query_results).await
         }
     });
-    let responses = join_all(futs).await;
+    let reddit_limit = deps.settings.reddit_post_limit.clamp(5, 10);
+    let (responses, reddit_pages) = tokio::join!(
+        join_all(futs),
+        search_reddit_pages(
+            &reddit_queries,
+            reddit_limit,
+            &deps.http_client,
+            &deps.settings
+        )
+    );
 
-    let mut pages: Vec<SearchPage> = Vec::with_capacity(responses.len());
+    let mut pages: Vec<SearchPage> = Vec::with_capacity(responses.len() + reddit_pages.len());
     for res in responses {
         match res {
             Ok(page) => {
@@ -693,6 +736,11 @@ async fn collect_urls_for_queries(
                 shared_state.record_error(err.to_string());
             }
         }
+    }
+    for page in reddit_pages {
+        shared_state.record_success();
+        usage_tracker.add_search(&page);
+        pages.push(page);
     }
 
     let queries_executed = expanded.len();
@@ -1290,6 +1338,16 @@ fn search_result_request_size(target_count: usize, settings: &Settings) -> usize
     settings
         .search_num_results
         .min((target_count * 2).max(settings.search_min_results_per_query))
+}
+
+fn lane_targets_reddit(lane: &LaneSpec, queries: &[SearchQuery]) -> bool {
+    let mentions_reddit = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("reddit") || lower.contains("r/")
+    };
+    mentions_reddit(&lane.name)
+        || mentions_reddit(&lane.goal)
+        || queries.iter().any(|q| mentions_reddit(&q.query))
 }
 
 fn store_url_records(storage: &Storage, run_id: &str, tasks: &[UrlTask]) {

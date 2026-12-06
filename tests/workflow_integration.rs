@@ -203,6 +203,7 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
     env_map.insert("EXA_API_KEY".into(), "test-key".into());
     env_map.insert("YOUTUBE_MAX_VIDEOS".into(), "0".into());
     env_map.insert("PODCAST_MAX_EPISODES".into(), "0".into());
+    env_map.insert("REDDIT_SEARCH_ENABLED".into(), "false".into());
     env_map.insert("REFINEMENT_ROUNDS".into(), "1".into());
     let settings = Settings::from_env_map(&env_map);
 
@@ -368,6 +369,7 @@ async fn all_search_401_fails_run_and_withholds_synthesis() {
     env_map.insert("EXA_API_KEY".into(), "bad-key".into());
     env_map.insert("YOUTUBE_MAX_VIDEOS".into(), "0".into());
     env_map.insert("PODCAST_MAX_EPISODES".into(), "0".into());
+    env_map.insert("REDDIT_SEARCH_ENABLED".into(), "false".into());
     let settings = Settings::from_env_map(&env_map);
 
     let storage = Storage::new(settings.database_path.clone());
