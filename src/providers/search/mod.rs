@@ -31,6 +31,9 @@ pub struct SearchProvider {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SearchHit {
+    /// Original 1-based provider position when known.
+    #[serde(default)]
+    pub rank: Option<usize>,
     pub url: String,
     pub title: Option<String>,
     pub published_date: Option<String>,
@@ -84,7 +87,7 @@ impl SearchBackend {
                 limit,
                 json!({
                     "query":query, "numResults":limit, "userLocation":user_location,
-                    "type":search_type, "contents":{"text":{"maxCharacters":20000}}
+                    "type":search_type, "contents":{"text":true}
                 }),
             ),
             Self::Tavily {
@@ -115,6 +118,7 @@ impl SearchBackend {
             requested_results: requested,
             ..Default::default()
         };
+        let empty_web = json!([]);
         let items = match self {
             Self::Exa { search_type, .. } => {
                 usage.reported_usd = data.pointer("/costDollars/total").and_then(Value::as_f64);
@@ -140,6 +144,10 @@ impl SearchBackend {
                         _ => None,
                     };
                 }
+                usage.estimated_usd = usage
+                    .reported_credits
+                    .or(usage.estimated_credits)
+                    .map(|credits| credits * 0.008);
                 data.get("results")
             }
             Self::Firecrawl { .. } => {
@@ -148,7 +156,13 @@ impl SearchBackend {
                     "Firecrawl reported an unsuccessful search"
                 );
                 usage.reported_credits = data.get("creditsUsed").and_then(Value::as_f64);
-                data.pointer("/data/web").or_else(|| data.get("web"))
+                data.pointer("/data/web")
+                    .or_else(|| data.get("web"))
+                    .or_else(|| {
+                        (data.get("success").and_then(Value::as_bool) == Some(true)
+                            && data.get("data").is_some_and(Value::is_object))
+                        .then_some(&empty_web)
+                    })
             }
         }
         .and_then(Value::as_array)
@@ -159,7 +173,8 @@ impl SearchBackend {
         }
         let hits = items
             .iter()
-            .filter_map(|item| {
+            .enumerate()
+            .filter_map(|(index, item)| {
                 let string = |field: &str| {
                     item.get(field)?
                         .as_str()
@@ -168,18 +183,24 @@ impl SearchBackend {
                         .map(str::to_owned)
                 };
                 let url = string("url")?;
+                let failed_scrape = matches!(self, Self::Firecrawl { .. })
+                    && item
+                        .pointer("/metadata/statusCode")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|code| !(200..300).contains(&code));
                 let (snippet, markdown) = match self {
                     Self::Exa { .. } => (None, string("text")),
                     Self::Tavily { .. } => (string("content"), string("raw_content")),
                     Self::Firecrawl { .. } => (string("description"), string("markdown")),
                 };
                 Some(SearchHit {
+                    rank: Some(index + 1),
                     url,
                     title: string("title"),
                     published_date: string("publishedDate").or_else(|| string("published_date")),
                     snippet,
-                    markdown,
-                    html: string("html"),
+                    markdown: if failed_scrape { None } else { markdown },
+                    html: if failed_scrape { None } else { string("html") },
                 })
             })
             .collect();
@@ -202,6 +223,10 @@ impl SearchProvider {
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<SearchPage> {
+        self.search_at(self.backend.endpoint(), query, limit).await
+    }
+
+    async fn search_at(&self, endpoint: &str, query: &str, limit: usize) -> Result<SearchPage> {
         let provider = self.backend.name();
         ensure!(
             !self.api_key.trim().is_empty(),
@@ -212,7 +237,7 @@ impl SearchProvider {
         ensure!(requested > 0, "search limit must be positive");
         let response = self
             .client
-            .post(self.backend.endpoint())
+            .post(endpoint)
             .bearer_auth(&self.api_key)
             .timeout(std::time::Duration::from_secs(60))
             .json(&body)
@@ -233,6 +258,62 @@ impl SearchProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn sends_provider_requests_and_decodes_responses_over_http() {
+        use wiremock::{
+            matchers::{body_partial_json, header, method},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let client = Client::new();
+        let cases = [
+            (
+                SearchBackend::Exa {
+                    search_type: "lite".into(),
+                    user_location: "US".into(),
+                },
+                json!({"type":"lite","numResults":10,"contents":{"text":true}}),
+                json!({"results":[{"url":"https://paper.test","text":"Exa document"}]}),
+                "Exa document",
+            ),
+            (
+                SearchBackend::Tavily {
+                    depth: "basic".into(),
+                    topic: "general".into(),
+                    auto_parameters: false,
+                    max_results: 5,
+                },
+                json!({"search_depth":"basic","max_results":5,"include_usage":true}),
+                json!({"results":[{"url":"https://paper.test","raw_content":"Tavily document"}]}),
+                "Tavily document",
+            ),
+            (
+                SearchBackend::Firecrawl {
+                    country: "US".into(),
+                    location: None,
+                },
+                json!({"limit":10,"sources":["web"],"scrapeOptions":{"formats":["markdown"]}}),
+                json!({"success":true,"data":{"web":[{"url":"https://paper.test","markdown":"Firecrawl document"}]}}),
+                "Firecrawl document",
+            ),
+        ];
+        for (backend, body, response, document) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(header("Authorization", "Bearer test"))
+                .and(body_partial_json(json!({"query":"test"})))
+                .and(body_partial_json(body))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let page = SearchProvider::new(client.clone(), backend, "test".into())
+                .search_at(&server.uri(), "test", 10)
+                .await
+                .unwrap();
+            assert_eq!(page.hits[0].markdown.as_deref(), Some(document));
+        }
+    }
 
     #[test]
     fn exa_prefers_reported_cost_and_accounts_for_extra_results() {
@@ -266,8 +347,18 @@ mod tests {
             country: "US".into(),
             location: None,
         };
-        let page = firecrawl.parse("test",2,&json!({"success":true,"creditsUsed":4,"data":{"web":[{"position":1,"url":"https://a.test"},{"position":2,"url":"https://b.test"}]}})).unwrap();
+        let page = firecrawl.parse("test",2,&json!({"success":true,"creditsUsed":4,"data":{"web":[{"position":1},{"position":2,"url":"https://a.test","markdown":"Not found","metadata":{"statusCode":404}},{"position":3,"url":"https://b.test"}]}})).unwrap();
         assert_eq!(page.hits[0].url, "https://a.test");
+        assert_eq!(page.hits[0].rank, Some(2));
+        assert!(page.hits[0].markdown.is_none());
         assert_eq!(page.usage.reported_credits, Some(4.0));
+        assert!(firecrawl
+            .parse("none", 2, &json!({"success":true,"data":{}}))
+            .unwrap()
+            .hits
+            .is_empty());
+        assert!(firecrawl
+            .parse("bad", 2, &json!({"success":true,"data":{"web":42}}))
+            .is_err());
     }
 }

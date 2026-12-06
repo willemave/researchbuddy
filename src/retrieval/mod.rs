@@ -45,7 +45,7 @@ fn canonical(url: &str) -> Option<(String, String)> {
         return None;
     }
     let host = parsed.host_str()?.trim_start_matches("www.").to_owned();
-    // Preserve client-side routes and signed URLs. Only strip conventional tracking fields.
+    // Keep hash routes and preserve the encoding and order of non-tracking fields.
     if !parsed
         .fragment()
         .is_some_and(|s| s.starts_with('/') || s.starts_with('!'))
@@ -72,6 +72,39 @@ fn canonical(url: &str) -> Option<(String, String)> {
     Some((parsed.into(), host))
 }
 
+struct Candidate<'a> {
+    host: String,
+    key: String,
+    hits: Vec<&'a SearchHit>,
+    discoveries: Vec<Discovery>,
+    score: f64,
+}
+
+impl Candidate<'_> {
+    fn into_ranked(self) -> RankedHit {
+        let first = self.hits[0];
+        let hit = SearchHit {
+            rank: first.rank,
+            url: first.url.clone(),
+            title: self.hits.iter().find_map(|h| h.title.as_ref()).cloned(),
+            published_date: self
+                .hits
+                .iter()
+                .find_map(|h| h.published_date.as_ref())
+                .cloned(),
+            snippet: self.hits.iter().find_map(|h| h.snippet.as_ref()).cloned(),
+            markdown: self.hits.iter().find_map(|h| h.markdown.as_ref()).cloned(),
+            html: self.hits.iter().find_map(|h| h.html.as_ref()).cloned(),
+        };
+        RankedHit {
+            hit,
+            canonical_url: self.key,
+            discoveries: self.discoveries,
+            fusion_score: self.score,
+        }
+    }
+}
+
 /// Supply pages in planner order. Network completion order must not break ties.
 pub fn reconcile(pages: &[SearchPage], seen: &HashSet<String>, limit: usize) -> Vec<RankedHit> {
     if limit == 0 {
@@ -82,7 +115,7 @@ pub fn reconcile(pages: &[SearchPage], seen: &HashSet<String>, limit: usize) -> 
         .filter_map(|s| canonical(s).map(|p| p.0))
         .collect();
     let mut by_url = HashMap::new();
-    let mut candidates: Vec<(String, RankedHit)> = Vec::new();
+    let mut candidates: Vec<Candidate> = Vec::new();
     let mut lists_seen = HashSet::new();
     for page in pages {
         if !lists_seen.insert((&page.provider, &page.query)) {
@@ -97,47 +130,41 @@ pub fn reconcile(pages: &[SearchPage], seen: &HashSet<String>, limit: usize) -> 
                 continue;
             }
             let index_in_pool = *by_url.entry(key.clone()).or_insert_with(|| {
-                candidates.push((
+                candidates.push(Candidate {
                     host,
-                    RankedHit {
-                        hit: hit.clone(),
-                        canonical_url: key,
-                        discoveries: vec![],
-                        fusion_score: 0.0,
-                    },
-                ));
+                    key,
+                    hits: vec![],
+                    discoveries: vec![],
+                    score: 0.0,
+                });
                 candidates.len() - 1
             });
-            let result = &mut candidates[index_in_pool].1;
-            let rank = index + 1;
-            result.fusion_score += 1.0 / (60 + rank) as f64;
+            let result = &mut candidates[index_in_pool];
+            result.hits.push(hit);
+            let rank = hit.rank.unwrap_or(index + 1);
+            result.score += 1.0 / (60.0 + rank as f64);
             result.discoveries.push(Discovery {
                 provider: page.provider.clone(),
                 query: page.query.clone(),
                 rank,
             });
-            // Keep the first ranked URL and enrich missing content from later providers.
-            if result.hit.markdown.is_none() {
-                result.hit.markdown.clone_from(&hit.markdown);
-            }
-            if result.hit.snippet.is_none() {
-                result.hit.snippet.clone_from(&hit.snippet);
-            }
-            if result.hit.html.is_none() {
-                result.hit.html.clone_from(&hit.html);
-            }
         }
     }
-    candidates.sort_by(|a, b| b.1.fusion_score.total_cmp(&a.1.fusion_score));
-    let mut hosts = HashSet::new();
-    let (first, repeats): (Vec<_>, Vec<_>) = candidates
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // A second page on the same host can still outrank a weak match elsewhere.
+    let mut per_host = HashMap::new();
+    let mut adjusted = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let previous = per_host.entry(candidate.host.clone()).or_insert(0);
+        let priority = candidate.score / (1.0 + 0.25 * *previous as f64);
+        *previous += 1;
+        adjusted.push((priority, candidate));
+    }
+    adjusted.sort_by(|a, b| b.0.total_cmp(&a.0));
+    adjusted
         .into_iter()
-        .partition(|(host, _)| hosts.insert(host.clone()));
-    first
-        .into_iter()
-        .chain(repeats)
         .take(limit)
-        .map(|(_, hit)| hit)
+        .map(|(_, c)| c.into_ranked())
         .collect()
 }
 
@@ -197,6 +224,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 1]
         );
+    }
+    #[test]
+    fn two_widely_returned_papers_can_share_a_host() {
+        let one = page(
+            "one",
+            &[
+                "https://papers.test/a",
+                "https://papers.test/b",
+                "https://other.test/",
+            ],
+        );
+        let two = page(
+            "two",
+            &[
+                "https://papers.test/a",
+                "https://papers.test/b",
+                "https://else.test/",
+            ],
+        );
+        let selected = reconcile(&[one, two], &HashSet::new(), 2);
+        assert_eq!(selected[1].hit.url, "https://papers.test/b");
     }
     #[test]
     fn exclude_seen_aliases_but_keep_semantic_query_parameters_and_hash_routes() {
