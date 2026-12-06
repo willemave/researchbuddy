@@ -147,23 +147,30 @@ pub fn resolve_local_agent_harness(settings: &Settings) -> Result<LocalAgentHarn
 }
 
 pub fn local_agent_env(harness_name: &str) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    local_agent_env_from(harness_name, std::env::vars().collect())
+}
 
+fn local_agent_env_from(
+    harness_name: &str,
+    mut env: HashMap<String, String>,
+) -> HashMap<String, String> {
     match harness_name {
         "codex" => {
-            let codex_home = env
+            if let Some(dir) = env
                 .get(RESEARCHBUDDY_CODEX_HOME_ENV)
-                .cloned()
-                .unwrap_or_else(|| home.join(".codex").to_string_lossy().to_string());
-            env.insert("CODEX_HOME".to_string(), codex_home);
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                env.insert("CODEX_HOME".to_string(), dir);
+            }
         }
         "claude" => {
-            if let Some(dir) = env.get(RESEARCHBUDDY_CLAUDE_CONFIG_DIR_ENV).cloned() {
+            if let Some(dir) = env
+                .get(RESEARCHBUDDY_CLAUDE_CONFIG_DIR_ENV)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
                 env.insert("CLAUDE_CONFIG_DIR".to_string(), dir);
-            } else {
-                env.entry("CLAUDE_CONFIG_DIR".to_string())
-                    .or_insert_with(|| home.join(".claude").to_string_lossy().to_string());
             }
         }
         _ => {}
@@ -840,5 +847,32 @@ mod tests {
         let args = build_claude_args(&settings, &req).unwrap();
         assert!(args.contains(&"--verbose".to_string()));
         assert!(!args.contains(&"--model".to_string()));
+    }
+
+    #[test]
+    fn local_agent_env_preserves_inherited_config_dirs_unless_overridden() {
+        let claude_default = local_agent_env_from("claude", HashMap::new());
+        assert!(!claude_default.contains_key("CLAUDE_CONFIG_DIR"));
+
+        let claude_override = local_agent_env_from(
+            "claude",
+            HashMap::from([(
+                RESEARCHBUDDY_CLAUDE_CONFIG_DIR_ENV.to_string(),
+                "/custom/claude".to_string(),
+            )]),
+        );
+        assert_eq!(
+            claude_override.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/custom/claude")
+        );
+
+        let codex_inherited = local_agent_env_from(
+            "codex",
+            HashMap::from([("CODEX_HOME".to_string(), "/inherited/codex".to_string())]),
+        );
+        assert_eq!(
+            codex_inherited.get("CODEX_HOME").map(String::as_str),
+            Some("/inherited/codex")
+        );
     }
 }
