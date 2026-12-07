@@ -6,17 +6,28 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResearchMode {
-    ProductReview,
-    RestaurantRecommendation,
-    GeneralResearch,
+    Services,
+    #[serde(alias = "product_review")]
+    Product,
+    #[serde(alias = "restaurant_recommendation")]
+    Dining,
+    Tech,
+    Science,
+    Business,
+    #[serde(alias = "general_research")]
+    General,
 }
 
 impl ResearchMode {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::ProductReview => "product_review",
-            Self::RestaurantRecommendation => "restaurant_recommendation",
-            Self::GeneralResearch => "general_research",
+            Self::Services => "services",
+            Self::Product => "product",
+            Self::Dining => "dining",
+            Self::Tech => "tech",
+            Self::Science => "science",
+            Self::Business => "business",
+            Self::General => "general",
         }
     }
 }
@@ -24,26 +35,6 @@ impl ResearchMode {
 impl fmt::Display for ResearchMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ResearchModeOption {
-    Auto,
-    Product,
-    Restaurant,
-    Research,
-}
-
-impl ResearchModeOption {
-    pub fn into_mode(self) -> Option<ResearchMode> {
-        match self {
-            Self::Auto => None,
-            Self::Product => Some(ResearchMode::ProductReview),
-            Self::Restaurant => Some(ResearchMode::RestaurantRecommendation),
-            Self::Research => Some(ResearchMode::GeneralResearch),
-        }
     }
 }
 
@@ -93,6 +84,8 @@ impl fmt::Display for SearchProviderName {
 pub enum SourceKind {
     Youtube,
     Reddit,
+    HackerNews,
+    Publication,
     Podcast,
     Forum,
     Blog,
@@ -106,6 +99,8 @@ impl SourceKind {
         match self {
             Self::Youtube => "youtube",
             Self::Reddit => "reddit",
+            Self::HackerNews => "hacker-news",
+            Self::Publication => "publication",
             Self::Podcast => "podcast",
             Self::Forum => "forum",
             Self::Blog => "blog",
@@ -122,6 +117,28 @@ impl SourceKind {
         }
         if lowered.contains("reddit.com") {
             return Self::Reddit;
+        }
+        if lowered.contains("news.ycombinator.com") {
+            return Self::HackerNews;
+        }
+        if [
+            "arxiv.org",
+            "pubmed.ncbi.nlm.nih.gov",
+            "pmc.ncbi.nlm.nih.gov",
+            "nature.com",
+            "science.org",
+            "nejm.org",
+            "thelancet.com",
+            "dl.acm.org",
+            "ieeexplore.ieee.org",
+            "biorxiv.org",
+            "medrxiv.org",
+            "doi.org",
+        ]
+        .iter()
+        .any(|m| lowered.contains(m))
+        {
+            return Self::Publication;
         }
         if crate::providers::media::podcast::is_podcast_url(url, title) {
             return Self::Podcast;

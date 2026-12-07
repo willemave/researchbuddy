@@ -1,6 +1,7 @@
 //! Domain-specific media and source adapters (Reddit, PDF, YouTube, Podcast, local audio).
 
 pub mod audio;
+pub mod hackernews;
 pub mod pdf;
 pub mod podcast;
 pub mod reddit;
@@ -33,6 +34,9 @@ pub async fn fetch_custom_content(
 ) -> Option<CustomContent> {
     if reddit::is_reddit_url(url) {
         return reddit::fetch_reddit_content(url, client, settings).await;
+    }
+    if hackernews::is_hn_url(url) {
+        return hackernews::fetch_hn_content(url, client).await;
     }
     if youtube::is_youtube_url(url) {
         return youtube::fetch_youtube_content(url, videos_dir, transcripts_dir, settings).await;

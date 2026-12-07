@@ -79,7 +79,7 @@ impl SearchBackend {
         }
     }
 
-    fn payload(&self, query: &str, limit: usize) -> (usize, Value) {
+    fn payload(&self, query: &str, limit: usize, category: Option<&str>) -> (usize, Value) {
         let limit = limit.min(100);
         match self {
             Self::Exa {
@@ -91,10 +91,11 @@ impl SearchBackend {
                     Some(n) => json!({"highlights":{"maxCharacters":n}}),
                     None => json!({"text":true}),
                 };
-                (
-                    limit,
-                    json!({"query":query,"numResults":limit,"userLocation":user_location,"type":search_type,"contents":contents}),
-                )
+                let mut body = json!({"query":query,"numResults":limit,"userLocation":user_location,"type":search_type,"contents":contents});
+                if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+                    body["category"] = json!(cat);
+                }
+                (limit, body)
             }
             Self::Tavily {
                 depth,
@@ -281,21 +282,36 @@ impl SearchProvider {
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<SearchPage> {
+        self.search_with_category(query, limit, None).await
+    }
+
+    pub async fn search_with_category(
+        &self,
+        query: &str,
+        limit: usize,
+        category: Option<&str>,
+    ) -> Result<SearchPage> {
         let endpoint = self
             .endpoint_override
             .as_deref()
             .unwrap_or_else(|| self.backend.endpoint());
-        self.search_at(endpoint, query, limit).await
+        self.search_at(endpoint, query, limit, category).await
     }
 
-    async fn search_at(&self, endpoint: &str, query: &str, limit: usize) -> Result<SearchPage> {
+    async fn search_at(
+        &self,
+        endpoint: &str,
+        query: &str,
+        limit: usize,
+        category: Option<&str>,
+    ) -> Result<SearchPage> {
         let provider = self.backend.name();
         ensure!(
             !self.api_key.trim().is_empty(),
             "{provider} API key is missing"
         );
         ensure!(!query.trim().is_empty(), "search query is empty");
-        let (requested, body) = self.backend.payload(query, limit);
+        let (requested, body) = self.backend.payload(query, limit, category);
         ensure!(requested > 0, "search limit must be positive");
         let response = self
             .client
@@ -371,7 +387,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let page = SearchProvider::new(client.clone(), backend, "test".into())
-                .search_at(&server.uri(), "test", 10)
+                .search_at(&server.uri(), "test", 10, None)
                 .await
                 .unwrap();
             assert_eq!(page.hits[0].markdown.as_deref(), Some(document));
@@ -388,7 +404,7 @@ mod tests {
         let backend = SearchProvider::from_settings(Client::new(), &settings)
             .unwrap()
             .backend;
-        let (_, payload) = backend.payload("q", 10);
+        let (_, payload) = backend.payload("q", 10, None);
         assert_eq!(
             payload["contents"],
             json!({"highlights":{"maxCharacters":4000}})
@@ -419,6 +435,11 @@ mod tests {
         let estimate = backend.parse("two", 20, &json!({"results":[]})).unwrap();
         assert!((estimate.usage.estimated_usd.unwrap() - 0.017).abs() < 1e-9);
         assert!(backend.parse("bad", 1, &json!({})).is_err());
+
+        let (_, with_cat) = backend.payload("sleep meta-analysis", 10, Some("publication"));
+        assert_eq!(with_cat["category"], "publication");
+        let (_, without_cat) = backend.payload("sleep meta-analysis", 10, None);
+        assert!(without_cat.get("category").is_none());
     }
 
     #[test]

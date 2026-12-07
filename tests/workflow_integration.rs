@@ -204,6 +204,7 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
     env_map.insert("YOUTUBE_MAX_VIDEOS".into(), "0".into());
     env_map.insert("PODCAST_MAX_EPISODES".into(), "0".into());
     env_map.insert("REDDIT_SEARCH_ENABLED".into(), "false".into());
+    env_map.insert("HN_SEARCH_ENABLED".into(), "false".into());
     env_map.insert("REFINEMENT_ROUNDS".into(), "1".into());
     let settings = Settings::from_env_map(&env_map);
 
@@ -282,7 +283,7 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
         headful: false,
         navigation_timeout_ms: 5000,
         output_dir: settings.storage_path.clone(),
-        research_mode: Some(ResearchMode::ProductReview),
+        research_mode: Some(ResearchMode::Product),
         planner_model: None,
         sub_agent_model: None,
         run_dir_name: None,
@@ -370,6 +371,7 @@ async fn all_search_401_fails_run_and_withholds_synthesis() {
     env_map.insert("YOUTUBE_MAX_VIDEOS".into(), "0".into());
     env_map.insert("PODCAST_MAX_EPISODES".into(), "0".into());
     env_map.insert("REDDIT_SEARCH_ENABLED".into(), "false".into());
+    env_map.insert("HN_SEARCH_ENABLED".into(), "false".into());
     let settings = Settings::from_env_map(&env_map);
 
     let storage = Storage::new(settings.database_path.clone());
@@ -413,7 +415,7 @@ async fn all_search_401_fails_run_and_withholds_synthesis() {
         headful: false,
         navigation_timeout_ms: 5000,
         output_dir: settings.storage_path.clone(),
-        research_mode: Some(ResearchMode::ProductReview),
+        research_mode: Some(ResearchMode::Product),
         planner_model: None,
         sub_agent_model: None,
         run_dir_name: None,
@@ -543,7 +545,7 @@ fn simultaneous_start_admits_only_one_run() {
     let bin = assert_cmd::cargo::cargo_bin("researchbuddy");
     let spawn_one = |prompt: &str| {
         std::process::Command::new(&bin)
-            .args(["start", prompt, "--json"])
+            .args(["start", prompt, "--domain", "product", "--json"])
             .env("RESEARCHBUDDY_HOME", &home)
             .env("EXA_API_KEY", "test-key")
             .env("AGENT_EXEC_COMMAND_TEMPLATE", "sleep 3")
@@ -744,4 +746,16 @@ fn legacy_v016_relative_paths_resolve_from_another_cwd() {
     .unwrap();
     assert_eq!(memory.source_cards.len(), 1);
     assert!(memory.source_cards[0].distilled_text.contains("41 dB"));
+}
+
+#[test]
+fn start_requires_explicit_domain_flag() {
+    let tmp = tempfile::tempdir().unwrap();
+    Command::cargo_bin("researchbuddy")
+        .unwrap()
+        .env("RESEARCHBUDDY_HOME", tmp.path())
+        .args(["start", "quiet dishwasher"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--domain"));
 }

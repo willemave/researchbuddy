@@ -29,7 +29,7 @@ use crate::cli::tap::{detect_github_remote, export_tap_repository, TapExportRequ
 use crate::config::Settings;
 use crate::constants::{expand_tilde, APP_VERSION};
 use crate::domain::{
-    PodcastEpisode, ResearchModeOption, ReviewRunRequest, RunRecord, RunRuntimeRecord, RunStatus,
+    PodcastEpisode, ResearchMode, ReviewRunRequest, RunRecord, RunRuntimeRecord, RunStatus,
 };
 use crate::llm::{LlmRunner, LocalHarnessRunner};
 use crate::pipeline::{
@@ -57,20 +57,33 @@ pub struct Cli {
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-pub enum CliMode {
-    Auto,
+pub enum CliDomain {
+    /// Local services and providers (doctors, optometrists, contractors, vets).
+    Services,
+    /// Products, ecommerce, gear, and appliances.
     Product,
-    Restaurant,
-    Research,
+    /// Restaurants, cafes, bars, and food guides.
+    Dining,
+    /// Software, developer tools, engineering, and AI.
+    Tech,
+    /// Scientific papers, medicine, benchmarks, and academic literature.
+    Science,
+    /// Companies, markets, filings, and finance.
+    Business,
+    /// Broad open-ended research.
+    General,
 }
 
-impl From<CliMode> for ResearchModeOption {
-    fn from(m: CliMode) -> Self {
-        match m {
-            CliMode::Auto => Self::Auto,
-            CliMode::Product => Self::Product,
-            CliMode::Restaurant => Self::Restaurant,
-            CliMode::Research => Self::Research,
+impl From<CliDomain> for ResearchMode {
+    fn from(d: CliDomain) -> Self {
+        match d {
+            CliDomain::Services => Self::Services,
+            CliDomain::Product => Self::Product,
+            CliDomain::Dining => Self::Dining,
+            CliDomain::Tech => Self::Tech,
+            CliDomain::Science => Self::Science,
+            CliDomain::Business => Self::Business,
+            CliDomain::General => Self::General,
         }
     }
 }
@@ -124,9 +137,9 @@ pub struct StartArgs {
     #[arg(long = "prompt-file")]
     pub prompt_file: Option<PathBuf>,
 
-    /// Force the research mode: auto, product, restaurant, or research.
-    #[arg(long, value_enum, default_value_t = CliMode::Auto)]
-    pub mode: CliMode,
+    /// Research domain for source routing and synthesis framing (required).
+    #[arg(long = "domain", value_enum, required = true)]
+    pub domain: CliDomain,
 
     /// Maximum total URLs to process.
     #[arg(long = "max-urls")]
@@ -962,7 +975,7 @@ fn handle_tap_export(args: TapExportArgs) -> Result<i32> {
 }
 
 fn build_run_request(prompt: &str, args: &StartArgs, settings: &Settings) -> ReviewRunRequest {
-    let mode_opt: ResearchModeOption = args.mode.into();
+    let mode: ResearchMode = args.domain.into();
     ReviewRunRequest {
         prompt: prompt.to_string(),
         max_urls: args.max_urls.unwrap_or(settings.max_urls).clamp(1, 1000),
@@ -976,7 +989,7 @@ fn build_run_request(prompt: &str, args: &StartArgs, settings: &Settings) -> Rev
             .output_dir
             .clone()
             .unwrap_or_else(|| settings.storage_path.clone()),
-        research_mode: mode_opt.into_mode(),
+        research_mode: Some(mode),
         planner_model: args.planner_model.clone(),
         sub_agent_model: args.sub_agent_model.clone(),
         run_dir_name: None,

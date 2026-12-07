@@ -78,8 +78,9 @@ pub struct Settings {
     pub seed_query_budget_ratio: f64,
     pub refinement_rounds: usize,
 
-    // Reddit
+    // Reddit & Hacker News
     pub reddit_search_enabled: bool,
+    pub hn_search_enabled: bool,
     pub reddit_client_id: Option<String>,
     pub reddit_client_secret: Option<String>,
     pub reddit_user_agent: String,
@@ -263,6 +264,7 @@ impl Settings {
             refinement_rounds: get_usize(env, "REFINEMENT_ROUNDS", 3, 1, 6),
 
             reddit_search_enabled: get_bool(env, "REDDIT_SEARCH_ENABLED", true),
+            hn_search_enabled: get_bool(env, "HN_SEARCH_ENABLED", true),
             reddit_client_id: get_str(env, "REDDIT_CLIENT_ID"),
             reddit_client_secret: get_str(env, "REDDIT_CLIENT_SECRET"),
             reddit_user_agent: get_str(env, "REDDIT_USER_AGENT")

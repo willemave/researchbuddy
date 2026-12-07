@@ -38,6 +38,7 @@ use crate::providers::browser::{
 };
 use crate::providers::media::{
     fetch_custom_content,
+    hackernews::search_hn_pages,
     podcast::{select_podcast_episodes, transcribe_podcast_episodes_with_timeout},
     reddit::{reddit_search_available, search_reddit_pages},
     youtube::transcribe_youtube_videos_with_timeout,
@@ -351,18 +352,21 @@ async fn execute_review_pipeline(
     let any_lane_targets_reddit = lanes
         .iter()
         .any(|l| lane_targets_reddit(l, &l.seed_queries));
+    let any_lane_targets_hn = lanes.iter().any(|l| lane_targets_hn(l, &l.seed_queries));
     let shared_state = Arc::new(SharedSearchState::default());
     let lane_futs = lanes
         .into_iter()
         .zip(search_budgets.into_iter())
         .enumerate()
         .map(|(idx, (lane, search_budget))| {
-            let reddit_fallback = !any_lane_targets_reddit && idx == 0;
+            let reddit_fallback = profile.use_reddit_search && !any_lane_targets_reddit && idx == 0;
+            let hn_fallback = profile.use_hn_search && !any_lane_targets_hn && idx == 0;
             run_lane(
                 run_id,
                 lane,
                 search_budget,
                 reddit_fallback,
+                hn_fallback,
                 shared_state.clone(),
                 request,
                 run_paths,
@@ -450,6 +454,7 @@ async fn run_lane(
     lane: LaneSpec,
     search_query_budget: usize,
     reddit_fallback: bool,
+    hn_fallback: bool,
     shared_state: Arc<SharedSearchState>,
     request: &ReviewRunRequest,
     run_paths: &RunPaths,
@@ -490,6 +495,7 @@ async fn run_lane(
         usage_tracker,
         true,
         reddit_fallback,
+        hn_fallback,
     )
     .await;
     remaining_search_queries = remaining_search_queries.saturating_sub(queries_used);
@@ -580,6 +586,7 @@ async fn run_lane(
             usage_tracker,
             false,
             false,
+            false,
         )
         .await;
         remaining_search_queries = remaining_search_queries.saturating_sub(used);
@@ -639,6 +646,7 @@ async fn collect_urls_for_queries(
     usage_tracker: &UsageTracker,
     apply_broad_shaping: bool,
     reddit_fallback: bool,
+    hn_fallback: bool,
 ) -> (Vec<UrlTask>, usize) {
     if budget == 0 || queries.is_empty() {
         return (Vec::new(), 0);
@@ -677,7 +685,7 @@ async fn collect_urls_for_queries(
     let per_query_results = search_result_request_size(budget, &deps.settings);
 
     // Run native Reddit search in parallel whenever this lane targets Reddit (or on the
-    // first lane's seed pass as a fallback), since Exa's index does not cover reddit.com.
+    // first lane's seed pass for Reddit-relevant domains), since Exa does not index reddit.com.
     let reddit_queries: Vec<String> = if reddit_search_available(&deps.settings) {
         if lane_targets_reddit(lane, queries) {
             queries
@@ -700,30 +708,61 @@ async fn collect_urls_for_queries(
         Vec::new()
     };
 
+    // Run free Algolia Hacker News search in parallel for `tech` or HN-targeted lanes.
+    let hn_queries: Vec<String> = if deps.settings.hn_search_enabled {
+        if lane_targets_hn(lane, queries) {
+            queries
+                .iter()
+                .take(3)
+                .map(|q| q.query.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else if hn_fallback && apply_broad_shaping {
+            queries
+                .iter()
+                .take(2)
+                .map(|q| q.query.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     // Execute queries concurrently under the shared search concurrency + QPS limiter while
     // preserving planner order so `retrieval::reconcile` tie-breaking is deterministic.
-    let futs = expanded.iter().map(|q| {
+    let futs = expanded.iter().enumerate().map(|(idx, q)| {
         let provider = deps.search_provider.clone();
         let limiter = deps.search_limiter.clone();
         let query_str = q.clone();
+        let category = exa_category_for_query(profile, idx, apply_broad_shaping);
         async move {
             let _permit = limiter.acquire().await;
-            debug!("Search ({}): {}", lane.name, query_str);
-            provider.search(&query_str, per_query_results).await
+            debug!(
+                "Search ({}, category={:?}): {}",
+                lane.name, category, query_str
+            );
+            provider
+                .search_with_category(&query_str, per_query_results, category)
+                .await
         }
     });
     let reddit_limit = deps.settings.reddit_post_limit.clamp(5, 10);
-    let (responses, reddit_pages) = tokio::join!(
+    let (responses, reddit_pages, hn_pages) = tokio::join!(
         join_all(futs),
         search_reddit_pages(
             &reddit_queries,
             reddit_limit,
             &deps.http_client,
             &deps.settings
-        )
+        ),
+        search_hn_pages(&hn_queries, 8, &deps.http_client, &deps.settings)
     );
 
-    let mut pages: Vec<SearchPage> = Vec::with_capacity(responses.len() + reddit_pages.len());
+    let mut pages: Vec<SearchPage> =
+        Vec::with_capacity(responses.len() + reddit_pages.len() + hn_pages.len());
     for res in responses {
         match res {
             Ok(page) => {
@@ -737,7 +776,7 @@ async fn collect_urls_for_queries(
             }
         }
     }
-    for page in reddit_pages {
+    for page in reddit_pages.into_iter().chain(hn_pages) {
         shared_state.record_success();
         usage_tracker.add_search(&page);
         pages.push(page);
@@ -1183,12 +1222,19 @@ async fn collect_podcast_transcripts(
 fn build_media_query(prompt: &str, profile: &ResearchProfile, source_kind: &str) -> String {
     match source_kind {
         "youtube" => match profile.mode {
-            ResearchMode::ProductReview => format!("{prompt} review comparison youtube"),
-            ResearchMode::GeneralResearch => format!("{prompt} explainer interview youtube"),
-            ResearchMode::RestaurantRecommendation => prompt.to_string(),
+            ResearchMode::Product => format!("{prompt} review comparison youtube"),
+            ResearchMode::Tech => format!("{prompt} architecture benchmark talk youtube"),
+            ResearchMode::Business => format!("{prompt} earnings analysis interview youtube"),
+            ResearchMode::General => format!("{prompt} explainer interview youtube"),
+            ResearchMode::Services | ResearchMode::Dining | ResearchMode::Science => {
+                prompt.to_string()
+            }
         },
         "podcast" => match profile.mode {
-            ResearchMode::ProductReview => format!("{prompt} podcast owner interview"),
+            ResearchMode::Product => format!("{prompt} podcast owner interview"),
+            ResearchMode::Tech => format!("{prompt} engineering podcast discussion"),
+            ResearchMode::Science => format!("{prompt} research podcast interview"),
+            ResearchMode::Business => format!("{prompt} business podcast interview"),
             _ => format!("{prompt} podcast interview discussion"),
         },
         _ => prompt.to_string(),
@@ -1340,6 +1386,26 @@ fn search_result_request_size(target_count: usize, settings: &Settings) -> usize
         .min((target_count * 2).max(settings.search_min_results_per_query))
 }
 
+fn exa_category_for_query(
+    profile: &ResearchProfile,
+    query_idx: usize,
+    is_seed_round: bool,
+) -> Option<&'static str> {
+    if !is_seed_round || profile.exa_categories.is_empty() {
+        return None;
+    }
+    if profile.exa_primary_category {
+        if query_idx == 0 {
+            return Some(profile.exa_categories[0]);
+        }
+        return None;
+    }
+    if query_idx == 0 {
+        return None;
+    }
+    profile.exa_categories.get(query_idx - 1).copied()
+}
+
 fn lane_targets_reddit(lane: &LaneSpec, queries: &[SearchQuery]) -> bool {
     let mentions_reddit = |text: &str| {
         let lower = text.to_ascii_lowercase();
@@ -1348,6 +1414,20 @@ fn lane_targets_reddit(lane: &LaneSpec, queries: &[SearchQuery]) -> bool {
     mentions_reddit(&lane.name)
         || mentions_reddit(&lane.goal)
         || queries.iter().any(|q| mentions_reddit(&q.query))
+}
+
+fn lane_targets_hn(lane: &LaneSpec, queries: &[SearchQuery]) -> bool {
+    let mentions_hn = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("hacker news")
+            || lower.contains("ycombinator")
+            || lower
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|tok| tok == "hn")
+    };
+    mentions_hn(&lane.name)
+        || mentions_hn(&lane.goal)
+        || queries.iter().any(|q| mentions_hn(&q.query))
 }
 
 fn store_url_records(storage: &Storage, run_id: &str, tasks: &[UrlTask]) {
