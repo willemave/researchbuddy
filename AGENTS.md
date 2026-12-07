@@ -1,141 +1,38 @@
-## Application Overview
+# ResearchBuddy
 
-Writing Buddy is an AI-powered writing assistant that transforms notes/outlines into polished prose. It uses a pipeline of specialized pydantic-ai agents for expansion, critique, and rewriting.
+Fast, concurrent Rust CLI for deep multi-lane web and community research with cited synthesis and zero-recrawl follow-up Q&A.
 
-**Key Components:**
-- **CLI** (`app/cli.py`): Typer-based run and follow-up commands
-- **API** (`app/main.py`): FastAPI REST endpoints for React frontend
-- **Agents** (`app/agents/`): Expander, Critics (3), Rewriters (2), Researcher
-- **Research** (`app/research/`): MCP tools + deep research providers (OpenAI/Google)
+## Architecture
 
-**Workflows:**
-| Type | Flow |
-|------|------|
-| Basic | outline → expand → critique → rewrite |
-| Research | outline → research → expand (with citations) → critique → rewrite |
-| Quick | paste text → critique → rewrite |
+- `src/bin/researchbuddy.rs` and `src/cli/` — `clap` CLI (`start`, `followup`, `status`, `watch`, `doctor`, `list`, `skills install openclaw`, hidden `run`, `_worker`, `transcribe`, `tap export`).
+- `src/config.rs` — layered environment configuration: process env > trusted ResearchBuddy `.env` (`$RESEARCHBUDDY_HOME/.env`, `~/.researchbuddy/.env`, `~/.config/researchbuddy/.env`) > Hermes/OpenClaw search keys (`~/.hermes/.env`, `~/.openclaw/.env`, `~/.openclaw/openclaw.json`). Untrusted working-directory `.env` files are never loaded.
+- `src/providers/search/mod.rs` — pooled `reqwest::Client` adapters for Exa (`auto` 10-result flat tier default, `lite` opt-in, `highlights` kept separate from full text, reads `costDollars.total`), Tavily, and Firecrawl.
+- `src/providers/media/reddit.rs` — native Reddit search and thread/comment extraction (OAuth2 via `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET`, local `reddit-cli` fallback, public JSON fallback), run in parallel with web search because `reddit.com/robots.txt` blocks unlicensed web crawlers including Exa.
+- `src/providers/browser.rs` and `src/providers/media/` — bounded 8 MiB static HTTP fetch, native Rust readability + HTML-to-Markdown (`dom_smoothie`, `html-to-markdown-rs`, `scraper`), lazy `chromiumoxide` fallback, plus PDF (`pdf-extract`), podcast, and YouTube (`yt-dlp --no-simulate` + Whisper) adapters.
+- `src/retrieval/mod.rs` — query expansion (`expand_queries`) and multi-query reconciliation (`reconcile`): RRF (`k=60`), canonical URL deduplication preserving semantic query params and hash routes, and soft host divisor (`1 + 0.25 * prior_on_host`).
+- `src/pipeline/` — concurrent lane planning, multi-lane search/crawl/refinement under a shared `SearchLimiter` (max 6 concurrent, 9 QPS ceiling), cross-lane discovery provenance merging, hierarchical token-budgeted synthesis (`tiktoken-rs` `o200k_base`), and follow-up Q&A.
+- `src/llm/harness.rs` — async local coding-agent subprocess runner (`codex`, `claude`, `amp`, or custom `AGENT_EXEC_COMMAND_TEMPLATE`) with strict JSON schemas, structured stdout error extraction, and inherited config-dir preservation.
+- `src/storage/` — WAL-mode SQLite (`rusqlite`) with atomic `BEGIN IMMEDIATE` `start` admission, readable run directories and filenames, and backward compatibility with legacy Python v0.1.6/v0.1.7 runs (including relative paths).
 
-See [docs/architecture.md](docs/architecture.md) for detailed architecture documentation.
+## Models & Search Defaults
 
----
+- **Harness priority**: `codex`, `claude`, `amp` (defaults to OpenAI / Codex).
+- **Tiered defaults** (when `DEFAULT_MODEL` and stage overrides are unset):
+  - **OpenAI (`codex`)**: `gpt-6.2-sol` for lane planning, final synthesis, and follow-up; `gpt-6.1-terra` for query refinement, lane/merge summaries, and PDF/YouTube/podcast summaries.
+  - **Claude (`AGENT_EXEC_PATH=claude`)**: `opus` for planning, final synthesis, and follow-up; `sonnet` for refinement and summaries (`--model` is passed explicitly so global `~/.claude/settings.json` defaults do not override it).
+- **Overrides**: `DEFAULT_MODEL`, `PLANNER_MODEL`, `REFINER_MODEL`, `SYNTHESIZER_MODEL`, `PDF_MODEL_NAME`, `YOUTUBE_SUMMARY_MODEL`, `PODCAST_SUMMARY_MODEL`, or `--planner-model` / `--sub-agent-model`.
+- **Search budgets**: `MAX_URLS=100`, `MAX_AGENTS=10`, `SEARCH_QUERY_BUDGET=40` (`5` per lane), `SEARCH_NUM_RESULTS=10`, `REDDIT_SEARCH_ENABLED=true`.
 
-## 1. Python / FastAPI Coding Rules
+## Build, Lint, and Test
 
-* **Functions over classes**.
-* **Full type hints**; validate with **Pydantic v2** models. Use `typing` for complex types.
-* **RORO** pattern (receive object, return object).
-* `lower_snake_case` for files/dirs; verbs in variables (`is_valid`, `has_permission`).
-* Guard-clause error handling; early returns over nested `else`.
-* **Docstrings**: Use Google-style for all public functions/classes.
-* **Constants**: Define in `app/constants.py` or module-level UPPER_CASE.
-
----
-
-## 2. FastAPI Best Practices
-
-* Use **lifespan** context, not `startup/shutdown` events.
-* Inject DB/session with dependencies; use `Annotated` for cleaner signatures.
-* Middleware order matters: logging → tracing → CORS → error capture.
-
----
-
-## 3. Code Quality & Safety
-
-* **No hardcoded secrets**; use `pydantic-settings` for config management.
-* **Input validation**: Always validate at boundaries (API, external services).
-* **SQL injection prevention**: Use parameterized queries, never f-strings.
-* **Graceful degradation**: Circuit breakers for external services.
-* **Error context**: Include request IDs, user context in error logs.
-
----
-
-## 4. Testing Requirements
-
-* **Write tests for all new functionality** in `app/tests/` using idiomatic pytest.
-* Test structure mirrors app structure: `tests/routers/`, `tests/services/`, etc.
-* Test file naming: `test_<module_name>.py`.
-* **Test categories**:
-  - Unit tests: isolated function/class testing
-  - Integration tests: API endpoints with test DB
-  - Contract tests: external service interactions
-* Use pytest fixtures for setup/teardown.
-* **TestClient** from FastAPI for endpoint testing.
-* Mock external dependencies with `pytest-mock` or `unittest.mock`.
-* **Run tests**: `pytest app/tests/ -v`
-* **Test data**: Use factories or fixtures, never production data.
-
----
-
-## 5. Development Workflow
-
-* **Pre-commit hooks**: `ruff` for linting/formatting
-* **Environment management**: `.env.example` template; never commit `.env`. Use `app/core/settings.py` and Pydantic for settings.
-* **Database migrations**: Alembic with descriptive revision messages.
-* **Error responses**: Consistent format with error codes, messages, details.
-* **Versioned releases**: If the user asks to "commit and push" changes that should ship through Homebrew/tap, also bump the app version in `pyproject.toml` and `app/constants.py`, create/push a new git tag, and update the tap formula to point at the new tagged release and SHA.
-
----
-
-## 6. Package & Dev Tools
-
-### Package Management (uv)
-```bash
-uv sync                    # Install all dependencies
-uv add <package>           # Add dependency
-uv add --dev <package>     # Add dev dependency
-source .venv/bin/activate  # Activate venv
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
 ```
 
-### Database
-```bash
-alembic upgrade head       # Apply migrations
-alembic revision -m "..."  # Create migration
-```
-
-### Code Quality
-```bash
-ruff check .               # Lint
-ruff format .              # Format
-pytest app/tests/ -v       # Run tests
-```
-
-### Running the App
-```bash
-# Setup
-uv sync && . .venv/bin/activate
-cp .env.example .env                 # Add your API keys
-alembic upgrade head                 # Apply migrations
-
-# CLI
-python -m app.cli run "your prompt"
-
-# API server (for React frontend)
-uvicorn app.main:app --reload        # Port 8000
-
-# Frontend (separate terminal)
-cd frontend && npm install && npm run dev  # Port 5173
-```
-
----
-
-## 7. Preferred Dev Tools
-
-* **LLM internet search**: Use the EXA MCP `web_search_exa` tool for any web/internet lookups (and `get_code_context_exa` for external API/library docs).
-* **LLM code search**: Use the Morph MCP `warp_grep` tool for repository code searches before opening files.
-
-| Tool | Purpose | Example |
-|------|---------|---------|
-| **fd** | Fast file finder | `fd -e py foo` |
-| **rg** | Fast code search | `rg "TODO"` |
-| **ast-grep (sg)** | AST-aware search | `sg -p 'if ($A) { $B }'` |
-| **jq** | JSON processor | `cat data.json \| jq '.items'` |
-| **fzf** | Fuzzy finder | `history \| fzf` |
-| **bat** | Better cat | `bat file.py` |
-| **eza** | Modern ls | `eza -l --git` |
-| **httpie** | HTTP client | `http GET api/foo` |
-| **delta** | Better git diff | `git diff` (with config) |
-
-
-**Keep all replies short, technical, and complete.**
-
-**Always run `ruff check` on touched Python files (or the repo) after a set of changes, and fix violations before final handoff whenever possible.**
+- `scripts/researchbuddy` (invoked by `~/.local/bin/researchbuddy`) builds and runs `target/release/researchbuddy`.
+- Keep `html-to-markdown-rs` pinned to `"=3.1.0"` unless the toolchain MSRV is upgraded past 1.99.
+- Total search failure (zero retrieved evidence) must fail the run (`RunStatus::Failed`) and withhold `synthesis.md`.
+- Offline integration tests set `REDDIT_SEARCH_ENABLED=false`, `YOUTUBE_MAX_VIDEOS=0`, and `PODCAST_MAX_EPISODES=0` to avoid live network calls.
