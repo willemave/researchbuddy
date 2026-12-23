@@ -58,6 +58,7 @@ pub fn export_tap_repository(req: &TapExportRequest) -> Result<Vec<PathBuf>> {
   url "{source_url}"
   sha256 "REPLACE_WITH_RELEASE_SHA256"
 
+  depends_on "cmake" => :build
   depends_on "rust" => :build
   depends_on "ffmpeg"
 
@@ -68,7 +69,9 @@ pub fn export_tap_repository(req: &TapExportRequest) -> Result<Vec<PathBuf>> {
   end
 
   test do
+    assert_match version.to_s, shell_output("#{{bin}}/researchbuddy --version")
     assert_match "ResearchBuddy", shell_output("#{{bin}}/researchbuddy --help")
+    assert_path_exists pkgshare/"skills/research/SKILL.md"
   end
 end
 "##,

@@ -354,27 +354,29 @@ async fn execute_review_pipeline(
         .any(|l| lane_targets_reddit(l, &l.seed_queries));
     let any_lane_targets_hn = lanes.iter().any(|l| lane_targets_hn(l, &l.seed_queries));
     let shared_state = Arc::new(SharedSearchState::default());
-    let lane_futs = lanes
-        .into_iter()
-        .zip(search_budgets.into_iter())
-        .enumerate()
-        .map(|(idx, (lane, search_budget))| {
-            let reddit_fallback = profile.use_reddit_search && !any_lane_targets_reddit && idx == 0;
-            let hn_fallback = profile.use_hn_search && !any_lane_targets_hn && idx == 0;
-            run_lane(
-                run_id,
-                lane,
-                search_budget,
-                reddit_fallback,
-                hn_fallback,
-                shared_state.clone(),
-                request,
-                run_paths,
-                profile,
-                deps,
-                usage_tracker,
-            )
-        });
+    let lane_futs =
+        lanes
+            .into_iter()
+            .zip(search_budgets)
+            .enumerate()
+            .map(|(idx, (lane, search_budget))| {
+                let reddit_fallback =
+                    profile.use_reddit_search && !any_lane_targets_reddit && idx == 0;
+                let hn_fallback = profile.use_hn_search && !any_lane_targets_hn && idx == 0;
+                run_lane(
+                    run_id,
+                    lane,
+                    search_budget,
+                    reddit_fallback,
+                    hn_fallback,
+                    shared_state.clone(),
+                    request,
+                    run_paths,
+                    profile,
+                    deps,
+                    usage_tracker,
+                )
+            });
     let lane_results = join_all(lane_futs).await;
 
     // Build source cards once and attach full cross-lane discovery provenance.

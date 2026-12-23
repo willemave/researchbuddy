@@ -188,6 +188,15 @@ fn resolve_default_research_skill_dir() -> Option<PathBuf> {
         candidates.push(cwd.join("skills").join(RESEARCH_SKILL_NAME));
     }
     if let Ok(exe) = std::env::current_exe() {
+        if let Some(prefix) = exe.parent().and_then(|p| p.parent()) {
+            candidates.push(
+                prefix
+                    .join("share")
+                    .join("researchbuddy")
+                    .join("skills")
+                    .join(RESEARCH_SKILL_NAME),
+            );
+        }
         if let Some(root) = exe
             .parent()
             .and_then(|p| p.parent())
