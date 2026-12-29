@@ -4,7 +4,7 @@ use std::fs;
 
 use tracing::warn;
 
-use crate::domain::{LaneResult, SourceCard, UrlTask};
+use crate::domain::{LaneResult, SourceCard, SourceKind, UrlTask};
 use crate::llm::build_lane_synthesis_prompt;
 use crate::pipeline::citations::assign_source_ids;
 use crate::pipeline::review::RunCtx;
@@ -61,8 +61,12 @@ impl EvidenceSet {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lanes.is_empty()
+    pub(crate) fn has_non_x_cards(&self) -> bool {
+        self.lanes.iter().any(|lane| {
+            lane.cards
+                .iter()
+                .any(|card| card.source_kind != SourceKind::X.as_str())
+        })
     }
 
     /// Number all sources. Lanes added later do not change earlier numbers.

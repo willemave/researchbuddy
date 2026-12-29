@@ -19,19 +19,23 @@ ResearchBuddy turns a messy research question into a short, cited answer. Instea
 prompt ── plan 4-8 lanes ── crawl in parallel ── compress evidence ── synthesize with citations
 ```
 
-It adapts automatically to three research modes:
+It adapts to seven explicit research domains (`--domain`):
 
-| Mode | Biases toward | Example |
-|------|---------------|---------|
-| **Product reviews** | Blog posts, Reddit, YouTube reviews, owner discussions | *"best dishwasher for quiet apartment"* |
-| **Restaurant picks** | Local magazines, neighborhood guides, Reddit, forums | *"best sushi restaurants in portland"* |
-| **General research** | Podcasts, YouTube, interviews, broader web analysis | *"history and current debate around nuclear fusion"* |
+| Domain | Biases toward | Example |
+|--------|---------------|---------|
+| **`services`** | Local directories, community forums, Reddit, owner feedback | *"best pediatric dentist in austin"* |
+| **`product`** | Independent reviews, Reddit, YouTube reviews, owner discussions | *"best dishwasher for quiet apartment"* |
+| **`dining`** | Local magazines, neighborhood guides, Reddit, forums | *"best sushi restaurants in portland"* |
+| **`tech`** | Docs, engineering blogs, Hacker News, Reddit, X (`small` by default) | *"postgres vs sqlite for single-node SaaS"* |
+| **`science`** | Peer-reviewed literature, preprints, benchmarks, primary sources | *"clinical evidence for low-dose naltrexone"* |
+| **`business`** | Filings, earnings analysis, analyst/operator commentary, X (`small` by default) | *"TSMC CoWoS packaging capacity outlook"* |
+| **`general`** | Podcasts, YouTube, interviews, broader web analysis | *"history and current debate around nuclear fusion"* |
 
 ---
 
 ## Quickstart
 
-**Requirements:** Python 3.11+, [uv](https://docs.astral.sh/uv/), one search provider key (Exa, Tavily, or Firecrawl).
+**Requirements:** A local agent harness (`codex`, `claude`, or `amp`), one search provider (Exa, Tavily, Firecrawl, or Chrome without a key), and Rust/Cargo if building from source.
 
 ```bash
 # Install
@@ -39,7 +43,7 @@ brew tap willemave/researchbuddy && brew install researchbuddy
 
 # Or from source
 git clone https://github.com/willemave/researchbuddy && cd researchbuddy
-uv sync && uv run playwright install chromium
+cargo build --release
 
 # Choose a search provider and validate
 researchbuddy setup          # Exa, Tavily, Firecrawl, or Chrome without a key
@@ -113,7 +117,7 @@ ResearchBuddy uses a **hierarchical task decomposition** architecture. The pipel
 
 **Follow-up memory.** After a run, `researchbuddy followup "..."` answers new questions from the current run's stored evidence instead of re-crawling. Evidence cards and synthesis are persisted for later Q&A.
 
-**Local ingestion.** Playwright crawling with headful fallback, Reddit API integration, YouTube captions with Whisper fallback, podcast RSS parsing and local Whisper transcription, and PDF extraction -- all running locally.
+**Local ingestion.** Static HTTP fetch with provider URL-to-content backup and Chrome (`chromiumoxide`) fallback, native Reddit and paid X lanes, YouTube captions with Whisper fallback, podcast RSS parsing and local Whisper transcription, and PDF extraction -- all orchestrated locally.
 
 ---
 
@@ -157,7 +161,7 @@ It also auto-loads search settings from local agent installs:
 - **OpenClaw env refs:** `~/.openclaw/.env`
 - **OpenClaw:** `~/.openclaw/openclaw.json`
 
-Hermes/OpenClaw search config is treated as the shared credential source and is not copied into ResearchBuddy `.env`. Copy `.env.example` to `.env` only for manual fallback configuration. Common settings:
+Hermes/OpenClaw search config is treated as the shared credential source and is not copied into ResearchBuddy `.env`. Run `researchbuddy setup` to write `~/.researchbuddy/.env` (untrusted `.env` files in the current working directory are never loaded). Common settings:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
@@ -169,13 +173,12 @@ Hermes/OpenClaw search config is treated as the shared credential source and is 
 | `X_BEARER_TOKEN` | -- | X API token for the paid X lane (optional) |
 | `X_LANE_SIZE` | by domain | `off`, `small`, `medium`, or `large` |
 | `REDDIT_CLIENT_ID` | -- | Reddit API (optional, improves forum sourcing) |
-| `PLANNER_MODEL` | `gpt-5.4` | LLM for lane planning |
-| `SYNTHESIZER_MODEL` | `gpt-5.4` | LLM for synthesis |
+| `PLANNER_MODEL` | harness default | Optional override LLM for lane planning |
+| `SYNTHESIZER_MODEL` | harness default | Optional override LLM for synthesis |
 | `MAX_URLS` | `100` | URL budget per run |
 | `YOUTUBE_MAX_VIDEOS` | `6` | YouTube transcript cap |
 | `PODCAST_MAX_EPISODES` | `4` | Podcast episode cap |
 | `WHISPER_MODEL` | `base` | Local Whisper model size |
-| `SEMANTIC_EMBEDDING_LOCAL_FILES_ONLY` | `true` | Avoid runtime Hugging Face downloads for semantic dedupe; falls back gracefully when the model is not cached |
 
 ---
 
@@ -261,11 +264,10 @@ Repository skill path: `skills/research`
 ## Development
 
 ```bash
-uv sync                          # install dependencies
-source .venv/bin/activate        # activate venv
-cp .env.example .env             # add your API keys
-pytest app/tests/ -v             # run tests
-ruff check . && ruff format .    # lint and format
+cargo test                                 # run unit and offline integration tests
+cargo clippy --all-targets -- -D warnings  # lint
+cargo fmt --check                          # format check
+cargo build --release                      # build release binary
 ```
 
 ---

@@ -1,5 +1,6 @@
 //! `researchbuddy setup`: choose how to search the web, test it once, and save the choice.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
@@ -8,7 +9,7 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
 
-use crate::config::{SearchProviderSetting, Settings};
+use crate::config::{resolve_x_token_in_env, SearchProviderSetting, Settings};
 use crate::domain::SearchProviderName;
 use crate::providers::browser::build_http_client;
 use crate::providers::media::x::XPlan;
@@ -93,15 +94,35 @@ pub async fn run_setup(args: SetupArgs, settings: &Settings) -> Result<i32> {
     if x_token.is_some() {
         println!("The X token was saved without a test, because X bills for each read.");
     }
+    let process_env: HashMap<String, String> = std::env::vars().collect();
     for (name, saved) in values {
-        let current = std::env::var(name).unwrap_or_default();
-        let current = current.trim();
-        if !current.is_empty() && !current.eq_ignore_ascii_case(saved) {
-            println!("Note: a different {name} in your environment overrides this file. Unset it to use the saved value.");
+        if let Some(overriding) = process_env_override(&process_env, name, saved) {
+            println!("Note: a different {overriding} in your environment overrides this file. Unset it to use the saved value.");
         }
     }
     println!("Next: researchbuddy doctor");
     Ok(0)
+}
+
+fn process_env_override(
+    process_env: &HashMap<String, String>,
+    name: &str,
+    saved: &str,
+) -> Option<String> {
+    if name == "X_BEARER_TOKEN" {
+        let (env_key, current) = resolve_x_token_in_env(process_env)?;
+        return (current != saved).then(|| env_key.to_string());
+    }
+    let current = process_env.get(name)?.trim();
+    if current.is_empty() {
+        return None;
+    }
+    let same = if name == "SEARCH_PROVIDER" {
+        current.eq_ignore_ascii_case(saved)
+    } else {
+        current == saved
+    };
+    (!same).then(|| name.to_string())
 }
 
 async fn test_search(settings: &Settings) -> Result<()> {
@@ -282,5 +303,18 @@ mod tests {
         for wrong in ["", "a b", "a\nX=1", "a#b", "\"a\""] {
             assert!(checked_secret(wrong, "key").is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn warns_when_x_token_alias_in_process_env_overrides_saved_token() {
+        let env = HashMap::from([("X_APP_BEARER_TOKEN".into(), "other_tok".into())]);
+        assert_eq!(
+            process_env_override(&env, "X_BEARER_TOKEN", "saved_tok").as_deref(),
+            Some("X_APP_BEARER_TOKEN")
+        );
+        assert_eq!(
+            process_env_override(&env, "X_BEARER_TOKEN", "other_tok"),
+            None
+        );
     }
 }

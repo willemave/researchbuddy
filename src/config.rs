@@ -460,8 +460,14 @@ impl Settings {
 ///
 /// Untrusted `.env` files in the caller's current working directory are never loaded.
 pub fn build_layered_env(home_dir: Option<&Path>) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
+    build_layered_env_from(std::env::vars().collect(), home_dir)
+}
 
+/// Same layered resolution starting from an explicit base environment (used in tests).
+pub fn build_layered_env_from(
+    mut env: HashMap<String, String>,
+    home_dir: Option<&Path>,
+) -> HashMap<String, String> {
     let home_env = env
         .get("RESEARCHBUDDY_HOME")
         .map(|v| v.trim())
@@ -509,26 +515,38 @@ fn parse_shared_provider(raw: &str) -> Option<SearchProviderName> {
     SearchProviderName::parse(raw).filter(|p| SearchProviderName::WITH_KEY.contains(p))
 }
 
-const X_TOKEN_KEYS: &[&str] = &["X_BEARER_TOKEN", "X_APP_BEARER_TOKEN"];
+pub const X_TOKEN_KEYS: &[&str] = &["X_BEARER_TOKEN", "X_APP_BEARER_TOKEN"];
+
+/// Resolve the effective X bearer token within one environment map, preferring `X_BEARER_TOKEN`.
+pub fn resolve_x_token_in_env(env: &HashMap<String, String>) -> Option<(&'static str, String)> {
+    X_TOKEN_KEYS
+        .iter()
+        .find_map(|&key| get_str(env, key).map(|val| (key, val)))
+}
+
+fn has_x_token(env: &HashMap<String, String>) -> bool {
+    resolve_x_token_in_env(env).is_some()
+}
 
 fn load_selected_dotenv(path: &Path, keys: &[&str], target_env: &mut HashMap<String, String>) {
     let Ok(iter) = dotenvy::from_path_iter(path) else {
         return;
     };
-    for item in iter.flatten() {
-        let (key, val) = item;
+    let mut layer: HashMap<String, String> = HashMap::new();
+    for (key, val) in iter.flatten() {
         if !keys.contains(&key.as_str()) {
             continue;
         }
         let cleaned = val.trim();
-        if cleaned.is_empty() || target_env.contains_key(&key) {
+        if cleaned.is_empty() {
             continue;
         }
         if key == "SEARCH_PROVIDER" && parse_shared_provider(cleaned).is_none() {
             continue;
         }
-        target_env.insert(key, cleaned.to_string());
+        layer.entry(key).or_insert_with(|| cleaned.to_string());
     }
+    merge_layer(layer, target_env);
 }
 
 fn load_dotenv_if_exists(path: &Path, target_env: &mut HashMap<String, String>) {
@@ -536,8 +554,29 @@ fn load_dotenv_if_exists(path: &Path, target_env: &mut HashMap<String, String>) 
         return;
     };
     // A blank line, as in `.env.example`, must not hide a value from a later file.
+    let mut layer: HashMap<String, String> = HashMap::new();
     for (key, val) in iter.flatten().filter(|(_, val)| !val.trim().is_empty()) {
+        layer.entry(key).or_insert(val);
+    }
+    merge_layer(layer, target_env);
+}
+
+/// Merge one lower-precedence layer into `target_env`. X token aliases are resolved per layer so a
+/// higher layer's alias (`X_APP_BEARER_TOKEN`) is never overridden by a lower layer's canonical
+/// `X_BEARER_TOKEN`.
+fn merge_layer(layer: HashMap<String, String>, target_env: &mut HashMap<String, String>) {
+    let target_has_x = has_x_token(target_env);
+    let layer_x = (!target_has_x)
+        .then(|| resolve_x_token_in_env(&layer))
+        .flatten();
+    for (key, val) in layer {
+        if X_TOKEN_KEYS.contains(&key.as_str()) {
+            continue;
+        }
         target_env.entry(key).or_insert(val);
+    }
+    if let Some((key, val)) = layer_x {
+        target_env.entry(key.to_string()).or_insert(val);
     }
 }
 
@@ -793,5 +832,52 @@ mod tests {
         load_selected_dotenv(&path, X_TOKEN_KEYS, &mut env);
         assert_eq!(env.len(), 1);
         assert_eq!(Settings::from_env_map(&env).x_bearer_token, "tok");
+    }
+
+    #[test]
+    fn higher_layer_x_token_wins_across_both_alias_directions() {
+        let home = tempfile::tempdir().unwrap();
+        let rb_dir = home.path().join(".researchbuddy");
+        fs::create_dir_all(&rb_dir).unwrap();
+        fs::write(home.path().join(".env"), "X_BEARER_TOKEN=from_home\n").unwrap();
+
+        // Process env alias beats lower-layer canonical key.
+        let proc_alias = HashMap::from([("X_APP_BEARER_TOKEN".into(), "from_proc_alias".into())]);
+        let merged = build_layered_env_from(proc_alias, Some(home.path()));
+        assert_eq!(
+            Settings::from_env_map(&merged).x_bearer_token,
+            "from_proc_alias"
+        );
+
+        // Process env canonical key beats lower-layer alias.
+        fs::write(
+            home.path().join(".env"),
+            "X_APP_BEARER_TOKEN=from_home_alias\n",
+        )
+        .unwrap();
+        let proc_canon = HashMap::from([("X_BEARER_TOKEN".into(), "from_proc_canon".into())]);
+        let merged = build_layered_env_from(proc_canon, Some(home.path()));
+        assert_eq!(
+            Settings::from_env_map(&merged).x_bearer_token,
+            "from_proc_canon"
+        );
+
+        // ResearchBuddy .env alias beats ~/.env canonical key.
+        fs::write(rb_dir.join(".env"), "X_APP_BEARER_TOKEN=from_rb_alias\n").unwrap();
+        fs::write(home.path().join(".env"), "X_BEARER_TOKEN=from_home_canon\n").unwrap();
+        let merged = build_layered_env_from(HashMap::new(), Some(home.path()));
+        assert_eq!(
+            Settings::from_env_map(&merged).x_bearer_token,
+            "from_rb_alias"
+        );
+
+        // Within a single file, canonical X_BEARER_TOKEN wins over X_APP_BEARER_TOKEN.
+        fs::write(
+            rb_dir.join(".env"),
+            "X_APP_BEARER_TOKEN=file_alias\nX_BEARER_TOKEN=file_canon\n",
+        )
+        .unwrap();
+        let merged = build_layered_env_from(HashMap::new(), Some(home.path()));
+        assert_eq!(Settings::from_env_map(&merged).x_bearer_token, "file_canon");
     }
 }

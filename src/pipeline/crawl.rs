@@ -122,7 +122,7 @@ pub(crate) async fn read_page(ctx: &RunCtx<'_>, task: &UrlTask) -> PageRead {
     }
     let page = page
         .or(attempts.best_thin.take())
-        .or_else(|| read_excerpt(task));
+        .or_else(|| read_excerpt(task, &mut attempts));
 
     let stored = match page {
         Some(page) => store_page(ctx, task, &page)
@@ -272,14 +272,21 @@ async fn read_with_browser(ctx: &RunCtx<'_>, task: &UrlTask) -> Result<PageText>
     PageText::from_html(PageReader::Browser, html, task)
 }
 
-fn read_excerpt(task: &UrlTask) -> Option<PageText> {
+fn read_excerpt(task: &UrlTask, attempts: &mut Attempts) -> Option<PageText> {
     let excerpt = task.provider_snippet.as_deref()?.trim();
-    (!excerpt.is_empty()).then(|| {
-        PageText::new(
-            PageReader::SearchExcerpt,
-            format!("{PROVIDER_EXCERPT_LABEL}\n\n{excerpt}"),
-        )
-    })
+    if excerpt.is_empty() || !excerpt.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    if let Some(marker) = text_challenge(excerpt) {
+        attempts
+            .failed
+            .push(format!("search excerpt: bot check (\"{marker}\")"));
+        return None;
+    }
+    Some(PageText::new(
+        PageReader::SearchExcerpt,
+        format!("{PROVIDER_EXCERPT_LABEL}\n\n{excerpt}"),
+    ))
 }
 
 fn store_page(ctx: &RunCtx<'_>, task: &UrlTask, page: &PageText) -> Result<()> {

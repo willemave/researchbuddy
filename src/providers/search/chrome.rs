@@ -18,7 +18,7 @@ use url::Url;
 
 use super::{SearchHit, SearchPage, SearchUsage};
 use crate::providers::browser::{launch_browser, BrowserHandle, FetchedHtml, WindowMode};
-use crate::providers::challenge::{html_challenge, visible_text};
+use crate::providers::challenge::{html_challenge_doc, visible_text};
 use crate::retrieval::canonical_url;
 
 const GOOGLE: &str = "https://www.google.com";
@@ -119,9 +119,14 @@ impl ChromeSearch {
             return Err(self.stop(err.to_string()));
         }
 
-        let mut deadline = Instant::now() + RESULTS_TIMEOUT;
-        let mut waiting_for_human = false;
+        let results_deadline = Instant::now() + RESULTS_TIMEOUT;
+        let mut human_deadline: Option<Instant> = None;
+        let mut logged_cleared = false;
         loop {
+            let active_deadline = human_deadline.unwrap_or(results_deadline);
+            if Instant::now() >= active_deadline {
+                break;
+            }
             let screen = match self.window.current().await {
                 Ok(page) => read_screen(&page),
                 // The tab cannot be read while it moves to another page.
@@ -130,33 +135,36 @@ impl ChromeSearch {
                     Screen::Unreadable
                 }
             };
+            if Instant::now() >= active_deadline {
+                break;
+            }
             match screen {
                 Screen::Results(mut hits) => {
                     hits.truncate(limit);
                     return Ok(result_page(query, limit, hits));
                 }
-                Screen::NeedsHuman if !waiting_for_human => {
-                    waiting_for_human = true;
-                    deadline = Instant::now() + self.human_check_timeout;
+                Screen::NeedsHuman if human_deadline.is_none() => {
+                    human_deadline = Some(Instant::now() + self.human_check_timeout);
                     warn!("Google is asking for a human check. Please clear it in the Chrome window within 3 minutes. Searches are paused.");
                     if let Err(err) = self.window.bring_to_front().await {
                         warn!("could not bring the Chrome window forward: {err:#}");
                     }
                 }
-                // After the check, Google still has to load the results.
-                Screen::Unrecognized if waiting_for_human => {
-                    info!("Human check cleared, continuing");
-                    waiting_for_human = false;
-                    deadline = Instant::now() + RESULTS_TIMEOUT;
+                // After the check, Google still has to load the results; keep the original human
+                // deadline intact so blank or alternating screens cannot extend or bypass it.
+                Screen::Unrecognized if human_deadline.is_some() && !logged_cleared => {
+                    logged_cleared = true;
+                    info!("Human check cleared, waiting for results");
                 }
                 Screen::NeedsHuman | Screen::Unrecognized | Screen::Unreadable => {}
             }
-            if Instant::now() >= deadline {
+            let active_deadline = human_deadline.unwrap_or(results_deadline);
+            if Instant::now() >= active_deadline {
                 break;
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-        if waiting_for_human {
+        if human_deadline.is_some() {
             return Err(self.stop("Google's human check was not cleared within 3 minutes".into()));
         }
         bail!("no result links found on Google's page, and no \"no results\" notice: its layout may have changed")
@@ -177,17 +185,36 @@ fn result_page(query: &str, limit: usize, hits: Vec<SearchHit>) -> SearchPage {
     }
 }
 
+fn is_google_web_search_url(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let site = host.strip_prefix("www.").unwrap_or(host);
+    let is_google_web = matches!(
+        site.strip_prefix("google.").map(|c| c.split_once('.')),
+        Some(None | Some(("co" | "com", _)))
+    );
+    matches!(url.scheme(), "http" | "https") && is_google_web && url.path() == "/search"
+}
+
 fn read_screen(page: &FetchedHtml) -> Screen {
     let url = Url::parse(&page.final_url).ok();
-    let is_check = url.is_some_and(|url| {
+    let is_check = url.as_ref().is_some_and(|url| {
         url.path().starts_with("/sorry") || url.host_str() == Some("consent.google.com")
     });
-    if is_check || html_challenge(&page.html).is_some() {
+    if is_check {
         return Screen::NeedsHuman;
     }
     let document = Html::parse_document(&page.html);
+    let visible = visible_text(&document);
+    if html_challenge_doc(&document, &visible).is_some() {
+        return Screen::NeedsHuman;
+    }
+    if !url.as_ref().is_some_and(is_google_web_search_url) {
+        return Screen::Unrecognized;
+    }
     let hits = organic_results(&document);
-    let text = visible_text(&document).to_lowercase();
+    let text = visible.to_lowercase();
     if hits.is_empty() && !NO_RESULTS_NOTICES.iter().any(|n| text.contains(n)) {
         return Screen::Unrecognized;
     }
@@ -275,6 +302,12 @@ fn is_ad(anchor: ElementRef<'_>) -> bool {
         })
 }
 
+fn is_snippet_boundary(el: ElementRef<'_>) -> bool {
+    let value = el.value();
+    matches!(value.name(), "body" | "html" | "main")
+        || matches!(value.id(), Some("search" | "rso" | "main" | "center_col"))
+}
+
 /// Text beside the link, from the largest block that holds no other result.
 fn snippet_for(anchor: ElementRef<'_>, link: &Selector, heading: &Selector) -> Option<String> {
     const MAX_CHARS: usize = 500;
@@ -282,6 +315,9 @@ fn snippet_for(anchor: ElementRef<'_>, link: &Selector, heading: &Selector) -> O
         .ancestors()
         .filter_map(ElementRef::wrap)
         .take_while(|block| {
+            if is_snippet_boundary(*block) {
+                return false;
+            }
             let results = block
                 .select(link)
                 .filter(|a| a.select(heading).next().is_some());
@@ -296,8 +332,21 @@ fn snippet_for(anchor: ElementRef<'_>, link: &Selector, heading: &Selector) -> O
 
 fn text_of(element: ElementRef<'_>) -> String {
     let mut words = Vec::new();
-    for text in element.text() {
-        words.extend(text.split_whitespace());
+    for node in element.descendants() {
+        let Some(text) = node.value().as_text() else {
+            continue;
+        };
+        let hidden = node.ancestors().any(|ancestor| {
+            ancestor.value().as_element().is_some_and(|el| {
+                matches!(
+                    el.name(),
+                    "script" | "style" | "noscript" | "template" | "svg"
+                )
+            })
+        });
+        if !hidden {
+            words.extend(text.split_whitespace());
+        }
     }
     words.join(" ")
 }
@@ -519,5 +568,97 @@ mod tests {
         assert!(chrome.search("two", 10).await.is_err());
         assert_eq!(window.opened.lock().unwrap().len(), 1);
         assert!(chrome.report_notes()[0].contains("profile in use"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alternating_check_and_blank_screens_never_extend_or_bypass_human_deadline() {
+        let mut screens = Vec::new();
+        for _ in 0..250 {
+            screens.push(("/sorry/index", CHECK));
+            screens.push(("/search", "<html></html>"));
+        }
+        let (chrome, window) = chrome(&screens);
+        let started = Instant::now();
+        let err = chrome.search("one", 10).await.unwrap_err();
+        assert!(err.to_string().contains("human check"), "{err}");
+        assert_eq!(started.elapsed().as_secs(), HUMAN_CHECK_TIMEOUT.as_secs());
+        // The stop latch must block any subsequent query from opening a tab.
+        assert!(chrome.search("two", 10).await.is_err());
+        assert_eq!(window.opened.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blank_screen_after_human_check_still_stops_searching_on_timeout() {
+        let (chrome, window) = chrome(&[("/sorry/index", CHECK), ("/search", "<html></html>")]);
+        let started = Instant::now();
+        let err = chrome.search("one", 10).await.unwrap_err();
+        assert!(err.to_string().contains("human check"), "{err}");
+        assert_eq!(started.elapsed().as_secs(), HUMAN_CHECK_TIMEOUT.as_secs());
+        assert!(chrome.search("two", 10).await.is_err());
+        assert_eq!(window.opened.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unrelated_page_with_linked_headings_is_not_accepted_as_google_results() {
+        struct UnrelatedWindow;
+        #[async_trait]
+        impl SearchWindow for UnrelatedWindow {
+            async fn open(&self, _url: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn current(&self) -> Result<FetchedHtml> {
+                Ok(FetchedHtml {
+                    html: RESULTS.into(),
+                    status_code: Some(200),
+                    final_url: "https://example.com/news".into(),
+                })
+            }
+            async fn bring_to_front(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) {}
+        }
+        let chrome = ChromeSearch::new(Arc::new(UnrelatedWindow));
+        let err = chrome.search("q", 10).await.unwrap_err();
+        assert!(err.to_string().contains("layout"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn results_returned_after_deadline_expiry_are_rejected() {
+        struct SlowWindow;
+        #[async_trait]
+        impl SearchWindow for SlowWindow {
+            async fn open(&self, _url: &str) -> Result<()> {
+                Ok(())
+            }
+            async fn current(&self) -> Result<FetchedHtml> {
+                tokio::time::sleep(RESULTS_TIMEOUT + Duration::from_secs(1)).await;
+                Ok(FetchedHtml {
+                    html: RESULTS.into(),
+                    status_code: Some(200),
+                    final_url: format!("{GOOGLE}/search?q=q"),
+                })
+            }
+            async fn bring_to_front(&self) -> Result<()> {
+                Ok(())
+            }
+            async fn close(&self) {}
+        }
+        let chrome = ChromeSearch::new(Arc::new(SlowWindow));
+        assert!(chrome.search("q", 10).await.is_err());
+    }
+
+    #[test]
+    fn single_result_page_snippet_does_not_leak_script_or_body_text() {
+        let html = r#"<html><body><script>window.secret = 1;</script><div id="rso"><div class="g"><a href="https://a.test/"><h3>Only result</h3></a><p>Clean snippet.</p></div></div><footer>Footer</footer></body></html>"#;
+        let doc = Html::parse_document(html);
+        let hits = organic_results(&doc);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].snippet.as_deref(), Some("Clean snippet."));
+
+        let bare = r#"<html><body><script>window.secret = 1;</script><a href="https://a.test/"><h3>Bare</h3></a></body></html>"#;
+        let bare_hits = organic_results(&Html::parse_document(bare));
+        assert_eq!(bare_hits.len(), 1);
+        assert_eq!(bare_hits[0].snippet, None);
     }
 }

@@ -58,11 +58,11 @@ Example:
 - `researchbuddy watch --timeout 900`
 
 ## doctor
-Usage: `researchbuddy doctor [--fix] [--skip-playwright]`
+Usage: `researchbuddy doctor [--fix]`
 Purpose: Check whether the current machine is ready to run the CLI.
 Behavior:
-- Validates API keys, binaries, Codex auth, Playwright launch, and writable storage paths.
-- Use `--fix` to repair setup and stale in-progress run records.
+- Validates search provider configuration and API keys, X lane config, local agent harness (`codex`, `claude`, or `amp`), Chromium binary, `ffmpeg`, and writable storage/database paths.
+- Use `--fix` to prepare storage/database and repair stale in-progress run records.
 - Run this before starting research on a new machine.
 Example:
 - `researchbuddy doctor`

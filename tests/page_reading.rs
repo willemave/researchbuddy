@@ -323,3 +323,93 @@ async fn an_unreadable_version_of_a_paper_is_replaced_by_another_version() {
     assert_eq!(paper["url"], url("/doi/10.1234/abc"));
     assert_eq!(paper["discoveries"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn bot_check_search_snippet_is_rejected_and_replaced_by_backfill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = offline_settings(tmp.path(), &[]);
+    let site = MockServer::start().await;
+    mount(&site, "/blocked", ResponseTemplate::new(403)).await;
+    mount(&site, "/spare", html(article("Spare model"))).await;
+    let url = |route: &str| format!("{}{route}", site.uri());
+
+    let exa = MockServer::start().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [
+                {
+                    "url": url("/blocked"),
+                    "title": "Blocked",
+                    "highlights": ["Please verify you are human to continue."]
+                },
+                {"url": url("/spare"), "title": "Spare"}
+            ]
+        })))
+        .mount(&exa)
+        .await;
+    Mock::given(path("/contents"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+        .mount(&exa)
+        .await;
+
+    let llm = Arc::new(PlannedLanes(json!([lane("Noise", 1)])));
+    let deps = offline_deps(&settings, llm, &exa);
+    let req = request(&settings.storage_path, 1);
+    let result = run_review(&req, &deps, None, true).await.unwrap();
+    assert_eq!((result.stats.fetched, result.stats.failed), (1, 1));
+
+    let run_dir = settings.storage_path.join("run");
+    let events = telemetry(&run_dir);
+    let blocked = page_read(&events, &url("/blocked"));
+    assert_eq!(blocked["usable_evidence"], false);
+    assert!(blocked["failed_readers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f
+            .as_str()
+            .unwrap_or_default()
+            .contains("search excerpt: bot check")));
+    let spare = page_read(&events, &url("/spare"));
+    assert_eq!(spare["selection_reason"], "backfill");
+    assert_eq!(spare["reader"], "static_http");
+
+    let stored: Vec<String> = fs::read_dir(run_dir.join("markdown"))
+        .unwrap()
+        .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(stored.len(), 1);
+    assert!(!stored[0].contains("verify you are human"));
+}
+
+#[tokio::test]
+async fn sole_blocked_page_with_bot_check_snippet_withholds_synthesis() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = offline_settings(tmp.path(), &[]);
+    let site = MockServer::start().await;
+    mount(&site, "/blocked", ResponseTemplate::new(403)).await;
+    let blocked_url = format!("{}/blocked", site.uri());
+
+    let exa = MockServer::start().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "results": [{
+                "url": blocked_url,
+                "title": "Blocked",
+                "highlights": ["Verify you are human"]
+            }]
+        })))
+        .mount(&exa)
+        .await;
+    Mock::given(path("/contents"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": []})))
+        .mount(&exa)
+        .await;
+
+    let llm = Arc::new(PlannedLanes(json!([lane("Noise", 1)])));
+    let deps = offline_deps(&settings, llm, &exa);
+    let req = request(&settings.storage_path, 1);
+    let err = run_review(&req, &deps, None, true).await.unwrap_err();
+    assert!(err.to_string().contains("no evidence"), "{err}");
+    assert!(!settings.storage_path.join("run/synthesis.md").exists());
+}

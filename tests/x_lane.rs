@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
+use chrono::{Duration, Utc};
 use serde_json::{json, Value};
 use wiremock::matchers::{path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -20,6 +21,10 @@ use support::{offline_deps, offline_settings};
 const RECENT: &str = "/tweets/search/recent";
 const ARCHIVE: &str = "/tweets/search/all";
 
+fn recent_timestamp() -> String {
+    (Utc::now() - Duration::days(1)).to_rfc3339()
+}
+
 /// `count` distinct posts, one per author. Post n has n replies.
 fn posts(request: &Request) -> ResponseTemplate {
     let param = |name: &str| {
@@ -29,13 +34,14 @@ fn posts(request: &Request) -> ResponseTemplate {
     let query = param("query");
     let count: usize = param("max_results").parse().unwrap();
     let salt = query.bytes().map(usize::from).sum::<usize>() * 100;
+    let created_at = recent_timestamp();
     let data: Vec<Value> = (0..count)
         .map(|i| {
             let id = (salt + i).to_string();
             json!({
                 "id": id, "author_id": format!("9{id}"), "conversation_id": id,
                 "text": format!("Take {id}: we ran this database in production for years"),
-                "created_at": "2026-12-28T10:00:00.000Z",
+                "created_at": created_at,
                 "public_metrics": {"like_count": 10, "retweet_count": 1, "quote_count": 0, "reply_count": i}
             })
         })
@@ -104,7 +110,10 @@ async fn each_size_stays_under_its_price() {
         let server = x_server().await;
         let results = collect(&server, size, false).await;
         let requests = server.received_requests().await.unwrap();
-        let sent: Vec<_> = requests.iter().filter(|r| r.url.path() == RECENT).collect();
+        let sent: Vec<_> = requests
+            .iter()
+            .filter(|r| r.url.path() == RECENT || r.url.path() == ARCHIVE)
+            .collect();
         assert_eq!(sent.len(), searches, "{size:?}");
         assert_eq!(requests.len(), searches + 1);
         // Asking for the authors with each search would bill all of them.
@@ -113,6 +122,28 @@ async fn each_size_stays_under_its_price() {
             .iter()
             .all(|r| r.url.as_str().contains("-is%3Aretweet+lang%3Aen")));
         assert!(!sent[0].url.as_str().contains("someone"));
+        let total_requested_posts: usize = sent
+            .iter()
+            .map(|r| {
+                r.url
+                    .query_pairs()
+                    .find(|(k, _)| k == "max_results")
+                    .unwrap()
+                    .1
+                    .parse::<usize>()
+                    .unwrap()
+            })
+            .sum();
+        let user_req = requests.iter().find(|r| r.url.path() == "/users").unwrap();
+        let user_ids_count = user_req
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "ids")
+            .unwrap()
+            .1
+            .split(',')
+            .count();
+        assert_eq!(user_ids_count, authors);
 
         let looked_up = results.author_lookup.as_ref().unwrap();
         assert_eq!(looked_up.returned_results, authors);
@@ -123,6 +154,10 @@ async fn each_size_stays_under_its_price() {
             .chain(looked_up.estimated_usd)
             .sum();
         assert!((spent - max_usd).abs() < 1e-9, "{size:?} spent {spent}");
+        assert!(
+            (total_requested_posts as f64 * 0.005 + user_ids_count as f64 * 0.010 - max_usd).abs()
+                < 1e-9
+        );
     }
 }
 
@@ -133,8 +168,156 @@ async fn large_adds_the_replies_of_the_busiest_posts() {
     let threads = results
         .sources
         .iter()
-        .filter(|s| s.markdown.contains("## Replies"));
+        .filter(|s| s.markdown.contains("## Conversation Context"));
     assert_eq!(threads.count(), 2);
+}
+
+#[tokio::test]
+async fn conversation_context_labels_authors_dedups_threads_and_picks_endpoint_by_age() {
+    let server = MockServer::start().await;
+    let recent_ts = recent_timestamp();
+    let old_ts = (Utc::now() - Duration::days(30)).to_rfc3339();
+    let recent_ts_clone = recent_ts.clone();
+    let old_ts_clone = old_ts.clone();
+
+    let answer = move |request: &Request| {
+        let query = request
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "query")
+            .unwrap()
+            .1
+            .into_owned();
+        if query.contains("conversation_id:conv_recent") {
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "id": "p_recent_1", "author_id": "auth_1", "conversation_id": "conv_recent",
+                        "text": "Original post already kept in the search results today",
+                        "created_at": recent_ts_clone,
+                        "public_metrics": {"like_count": 20, "retweet_count": 0, "quote_count": 0, "reply_count": 6}
+                    },
+                    {
+                        "id": "p_recent_followup", "author_id": "auth_1", "conversation_id": "conv_recent",
+                        "text": "Same author follow-up with latency benchmarks from production",
+                        "created_at": recent_ts_clone,
+                        "public_metrics": {"like_count": 8, "retweet_count": 0, "quote_count": 0, "reply_count": 0}
+                    },
+                    {
+                        "id": "p_recent_other", "author_id": "auth_99", "conversation_id": "conv_recent",
+                        "text": "Different account confirming the failover behavior in staging",
+                        "created_at": recent_ts_clone,
+                        "public_metrics": {"like_count": 4, "retweet_count": 0, "quote_count": 0, "reply_count": 0}
+                    }
+                ]
+            }));
+        }
+        if query.contains("conversation_id:conv_old") {
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    {
+                        "id": "p_old_other", "author_id": "auth_77", "conversation_id": "conv_old",
+                        "text": "Historical thread note from another engineer last month",
+                        "created_at": old_ts_clone,
+                        "public_metrics": {"like_count": 5, "retweet_count": 0, "quote_count": 0, "reply_count": 0}
+                    }
+                ]
+            }));
+        }
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "p_recent_1", "author_id": "auth_1", "conversation_id": "conv_recent",
+                    "text": "Primary recent post discussing failover behavior in detail",
+                    "created_at": recent_ts_clone,
+                    "public_metrics": {"like_count": 20, "retweet_count": 1, "quote_count": 0, "reply_count": 6}
+                },
+                {
+                    "id": "p_recent_2", "author_id": "auth_2", "conversation_id": "conv_recent",
+                    "text": "Second kept post sharing the exact same recent conversation",
+                    "created_at": recent_ts_clone,
+                    "public_metrics": {"like_count": 15, "retweet_count": 0, "quote_count": 0, "reply_count": 5}
+                },
+                {
+                    "id": "p_old", "author_id": "auth_3", "conversation_id": "conv_old",
+                    "text": "Older post from a month ago about failover recovery",
+                    "created_at": old_ts_clone,
+                    "public_metrics": {"like_count": 12, "retweet_count": 0, "quote_count": 0, "reply_count": 4}
+                }
+            ]
+        }))
+    };
+
+    for route in [RECENT, ARCHIVE] {
+        Mock::given(path(route))
+            .respond_with(answer.clone())
+            .mount(&server)
+            .await;
+    }
+    Mock::given(path("/users"))
+        .respond_with(users)
+        .mount(&server)
+        .await;
+
+    let plan = XPlan {
+        queries: 1,
+        posts_per_query: 10,
+        authors: 5,
+        threads: 2,
+        replies_per_thread: 10,
+    };
+    let queries = [XQuery {
+        query: "database failover".into(),
+        archive: false,
+    }];
+    let results = client(&server).collect(plan, &queries).await;
+
+    let requests = server.received_requests().await.unwrap();
+    let thread_reqs: Vec<(&str, String)> = requests
+        .iter()
+        .filter(|r| r.url.path() == RECENT || r.url.path() == ARCHIVE)
+        .filter_map(|r| {
+            let q = r
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "query")?
+                .1
+                .into_owned();
+            q.contains("conversation_id:").then_some((r.url.path(), q))
+        })
+        .collect();
+    // Shared conversation_id is fetched once (recent -> /recent, old -> /all).
+    assert_eq!(thread_reqs.len(), 2, "{thread_reqs:?}");
+    assert!(thread_reqs
+        .iter()
+        .any(|(p, q)| *p == RECENT && q.contains("conversation_id:conv_recent")));
+    assert!(thread_reqs
+        .iter()
+        .any(|(p, q)| *p == ARCHIVE && q.contains("conversation_id:conv_old")));
+
+    // Author lookup only fetches the 3 kept post authors, never conversation-only authors.
+    let user_req = requests.iter().find(|r| r.url.path() == "/users").unwrap();
+    let ids = user_req
+        .url
+        .query_pairs()
+        .find(|(k, _)| k == "ids")
+        .unwrap()
+        .1;
+    assert_eq!(ids.split(',').count(), 3, "{ids}");
+
+    let primary = results
+        .sources
+        .iter()
+        .find(|s| s.url.ends_with("/p_recent_1"))
+        .unwrap();
+    assert!(primary.markdown.contains("## Conversation Context"));
+    assert!(primary
+        .markdown
+        .contains("Follow-up by same author (post p_recent_followup)"));
+    assert!(primary
+        .markdown
+        .contains("Conversation post by account auth_99 (post p_recent_other)"));
+    assert!(!primary.markdown.contains("Reply from another account"));
 }
 
 #[tokio::test]
@@ -312,4 +495,56 @@ async fn posts_alone_do_not_support_a_report() {
     let server = x_server().await;
     let result = review(&server, "", ResearchMode::Tech, None).await;
     assert!(result.unwrap_err().to_string().contains("no evidence"));
+}
+
+#[tokio::test]
+async fn sole_x_url_from_web_lane_does_not_bypass_non_x_evidence_guard() {
+    let run_with_web_results = |web_results: Value| async move {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = offline_settings(tmp.path(), &[("X_LANE_SIZE", "")]);
+        let exa = MockServer::start().await;
+        Mock::given(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({ "results": web_results })),
+            )
+            .mount(&exa)
+            .await;
+        let x = x_server().await;
+        let llm = Arc::new(Planner(Mutex::default()));
+        let mut deps = offline_deps(&settings, llm, &exa);
+        deps.x_client = Some(client(&x));
+        let request = ReviewRunRequest {
+            prompt: "database failover".into(),
+            max_urls: 2,
+            max_agents: 1,
+            headful: false,
+            navigation_timeout_ms: 5000,
+            output_dir: settings.storage_path.clone(),
+            research_mode: Some(ResearchMode::Tech),
+            x_lane: None,
+            planner_model: None,
+            sub_agent_model: None,
+            run_dir_name: Some("run".into()),
+        };
+        run_review(&request, &deps, None, true).await
+    };
+
+    let x_only = json!([{
+        "url": "https://x.com/someone/status/42",
+        "text": "Failover takes 30 seconds in our cluster. ".repeat(20)
+    }]);
+    let err = run_with_web_results(x_only).await.unwrap_err();
+    assert!(err.to_string().contains("no evidence"), "{err}");
+
+    let mixed = json!([
+        {
+            "url": "https://x.com/someone/status/42",
+            "text": "Failover takes 30 seconds in our cluster. ".repeat(20)
+        },
+        {
+            "url": "https://docs.test/failover",
+            "text": "Official failover benchmark guide. ".repeat(20)
+        }
+    ]);
+    assert!(run_with_web_results(mixed).await.is_ok());
 }

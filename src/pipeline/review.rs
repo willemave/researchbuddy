@@ -17,8 +17,8 @@ use crate::constants::{
 };
 use crate::domain::{
     FollowupMemory, LaneSpec, PodcastTranscript, ResearchMode, ReviewRunRequest, ReviewRunResult,
-    ReviewRunStats, RunPaths, RunRecord, RunStatus, SearchUsageSnapshot, SourceCard, UsageSnapshot,
-    UsageTracker, YouTubeTranscript,
+    ReviewRunStats, RunPaths, RunRecord, RunStatus, SearchUsageSnapshot, SourceCard, SourceKind,
+    UsageSnapshot, UsageTracker, YouTubeTranscript,
 };
 use crate::llm::{build_transcript_summary_prompt, LlmRequest, LlmRunner, ModelTier};
 use crate::pipeline::evidence::EvidenceSet;
@@ -311,11 +311,11 @@ async fn execute_review_pipeline(
             .iter()
             .map(|t| (t.url.as_str(), t.title.as_deref(), t.transcript.as_str())),
     );
-    if evidence.is_empty() {
+    if !evidence.has_non_x_cards() {
         if let Some(sample) = ctx.searches.total_failure() {
             bail!("{sample}; withholding unsupported synthesis");
         }
-        bail!("no evidence could be retrieved from search or media sources; withholding unsupported synthesis");
+        bail!("no evidence could be retrieved from non-X search or media sources; withholding unsupported synthesis");
     }
 
     // Added after the check above, because posts alone do not support a report.
@@ -332,7 +332,16 @@ async fn execute_review_pipeline(
         model_override: request.sub_agent_model.as_deref(),
     };
     evidence.number_sources();
-    let mut summaries = synthesize_lanes(synthesis, evidence.packets(&ctx, 0)).await?;
+    let packets = evidence.packets(&ctx, 0);
+    if !packets.iter().any(|packet| {
+        packet
+            .cards
+            .iter()
+            .any(|card| card.source_kind != SourceKind::X.as_str())
+    }) {
+        bail!("no evidence from non-X sources fits the synthesis token limits; withholding unsupported synthesis");
+    }
+    let mut summaries = synthesize_lanes(synthesis, packets).await?;
     // Gap searches are on top of the budget, which Chrome's limit does not allow.
     if deps.settings.synthesis_gap_closure_enabled && !deps.search_provider.is_browser() {
         let first_new = evidence.lanes.len();

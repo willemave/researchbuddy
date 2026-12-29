@@ -77,13 +77,12 @@ Options:
 - `--lines INTEGER`: initial log lines to print.
 
 ## `researchbuddy doctor`
-- Validates required API keys, binaries, Codex auth, Playwright browser launch, writable storage paths, and current-run health.
-- Use `--fix` when local setup or stale run records should be repaired before the final doctor report.
+- Validates search provider configuration and API keys, X lane config, local agent harness (`codex`, `claude`, or `amp`), Chromium binary, `ffmpeg`, writable storage/database paths, and current-run health.
+- Use `--fix` when local storage/database setup or stale run records should be repaired before the final doctor report.
 - If it fails on a dependency such as `ffmpeg`, read `references/troubleshooting.md`.
 
 Options:
-- `--fix`: validate detected search config, prepare storage/database, install Playwright browsers, repair stale runs, then rerun checks.
-- `--install-playwright` / `--skip-playwright`: control browser installation during `--fix`.
+- `--fix`: validate detected search config, prepare storage/database, repair stale runs, then rerun checks.
 
 ## `researchbuddy list`
 - Lists recent saved runs.

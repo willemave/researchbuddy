@@ -316,21 +316,28 @@ impl XClient {
         let kept = select_posts(posts, plan.authors);
 
         let mut threads: HashMap<String, Vec<Post>> = HashMap::new();
+        let mut seen_conversations: HashSet<&str> = HashSet::new();
         let mut busiest: Vec<&Post> = kept
             .iter()
             .filter(|p| p.replies >= MIN_REPLIES_FOR_THREAD && !p.conversation_id.is_empty())
             .collect();
         busiest.sort_by_key(|p| std::cmp::Reverse(p.replies));
-        for post in busiest.into_iter().take(plan.threads) {
+        for post in busiest {
+            if threads.len() >= plan.threads {
+                break;
+            }
+            if !seen_conversations.insert(post.conversation_id.as_str()) {
+                continue;
+            }
             let query = format!(
                 "conversation_id:{} -is:retweet lang:en",
                 post.conversation_id
             );
-            let mut replies = lane
+            let mut conversation = lane
                 .search(&query, plan.replies_per_thread, is_older_than_recent(post))
                 .await;
-            replies.retain(|reply| reply.id != post.id && !is_promotional(&reply.text));
-            threads.insert(post.id.clone(), replies);
+            conversation.retain(|entry| !is_promotional(&entry.text));
+            threads.insert(post.conversation_id.clone(), conversation);
         }
 
         let mut ids: Vec<&str> = kept.iter().map(|p| p.author_id.as_str()).collect();
@@ -353,7 +360,13 @@ impl XClient {
             author_lookup,
             sources: kept
                 .iter()
-                .map(|post| to_source(post, authors.get(&post.author_id), threads.get(&post.id)))
+                .map(|post| {
+                    to_source(
+                        post,
+                        authors.get(&post.author_id),
+                        threads.get(&post.conversation_id),
+                    )
+                })
                 .collect(),
         }
     }
@@ -374,23 +387,22 @@ impl Lane<'_> {
             return Vec::new();
         }
         let started = Instant::now();
-        let mut result = Err(XError {
-            status: None,
-            message: String::new(),
-        });
-        let archive = archive && !self.archive_refused;
-        if archive {
+        let result = if archive && !self.archive_refused {
             if let Some(last) = self.last_archive_search {
                 tokio::time::sleep(ARCHIVE_INTERVAL.saturating_sub(last.elapsed())).await;
             }
             self.last_archive_search = Some(Instant::now());
-            result = self.client.search(query, max, true).await;
+            let archive_res = self.client.search(query, max, true).await;
             // Not every X plan includes the archive.
-            self.archive_refused = result.as_ref().is_err_and(XError::is_refusal);
-        }
-        if !archive || self.archive_refused {
-            result = self.client.search(query, max, false).await;
-        }
+            if archive_res.as_ref().is_err_and(XError::is_refusal) {
+                self.archive_refused = true;
+                self.client.search(query, max, false).await
+            } else {
+                archive_res
+            }
+        } else {
+            self.client.search(query, max, false).await
+        };
         let latency_ms = started.elapsed().as_millis() as u64;
         self.stopped = result.as_ref().is_err_and(XError::is_final);
         let (posts, result) = match result {
@@ -455,19 +467,17 @@ fn select_posts(mut posts: Vec<Post>, max_authors: usize) -> Vec<Post> {
     let mut seen = HashSet::new();
     let mut kept = Vec::new();
     for post in posts {
-        if is_promotional(&post.text) || !seen.insert(copy_key(&post.text)) {
+        if is_promotional(&post.text) {
             continue;
         }
-        let authors = per_author.len();
-        let count = per_author.entry(post.author_id.clone()).or_insert(0);
-        let is_new = *count == 0;
-        if (is_new && authors >= max_authors) || *count >= MAX_POSTS_PER_AUTHOR {
-            if is_new {
-                per_author.remove(&post.author_id);
-            }
+        let count = per_author.get(&post.author_id).copied().unwrap_or(0);
+        if (count == 0 && per_author.len() >= max_authors) || count >= MAX_POSTS_PER_AUTHOR {
             continue;
         }
-        *count += 1;
+        if !seen.insert(copy_key(&post.text)) {
+            continue;
+        }
+        per_author.insert(post.author_id.clone(), count + 1);
         kept.push(post);
     }
     kept
@@ -554,14 +564,24 @@ fn to_source(post: &Post, author: Option<&Author>, replies: Option<&Vec<Post>>) 
         String::new(),
         post.text.clone(),
     ]);
-    if let Some(replies) = replies.filter(|r| !r.is_empty()) {
-        lines.extend([String::new(), "## Replies".to_string()]);
-        lines.extend(replies.iter().map(|reply| {
-            let text = reply.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!(
-                "- Reply from another account: {text} ({} likes)",
-                reply.likes
-            )
+    let context_posts: Vec<&Post> = replies
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.id != post.id)
+        .collect();
+    if !context_posts.is_empty() {
+        lines.extend([String::new(), "## Conversation Context".to_string()]);
+        lines.extend(context_posts.iter().map(|entry| {
+            let text = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = if entry.author_id == post.author_id {
+                format!("Follow-up by same author (post {})", entry.id)
+            } else {
+                format!(
+                    "Conversation post by account {} (post {})",
+                    entry.author_id, entry.id
+                )
+            };
+            format!("- {label}: {text} ({} likes)", entry.likes)
         }));
     }
     XSource {
@@ -595,5 +615,42 @@ mod tests {
         ] {
             assert!(!is_promotional(useful), "{useful}");
         }
+    }
+
+    #[test]
+    fn over_cap_author_does_not_block_eligible_author_with_matching_prefix() {
+        let make = |id: &str, author: &str, text: &str, likes: u64| Post {
+            id: id.into(),
+            author_id: author.into(),
+            conversation_id: id.into(),
+            text: text.into(),
+            created_at: None,
+            likes,
+            reposts: 0,
+            replies: 0,
+            query: "q".into(),
+            rank: 0,
+        };
+        let shared = "We measured failover latency across three regions during peak traffic today";
+        let posts = vec![
+            make(
+                "1",
+                "a1",
+                "First distinct report about regional database failover latency",
+                100,
+            ),
+            make(
+                "2",
+                "a1",
+                "Second distinct report about regional database failover behavior",
+                90,
+            ),
+            // Third post by a1 exceeds MAX_POSTS_PER_AUTHOR and must not poison dedup for a2.
+            make("3", "a1", shared, 80),
+            make("4", "a2", shared, 70),
+        ];
+        let kept = select_posts(posts, 5);
+        let ids: Vec<&str> = kept.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["1", "2", "4"]);
     }
 }

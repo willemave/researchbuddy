@@ -132,9 +132,15 @@ fn urls_to_markers(
         }
     };
     let unlinked = markdown_link_re().replace_all(body, |found: &Captures<'_>| {
-        let (label, cite) = (&found[1], marker(&found[2]));
+        let label = &found[1];
+        let dest = found
+            .get(2)
+            .or_else(|| found.get(3))
+            .map_or("", |m| m.as_str())
+            .trim();
+        let cite = marker(dest);
         // `[S3](url)` and `[https://…](url)` have no words worth keeping.
-        if !parse_ids(label).is_empty() || label.contains("://") {
+        if !parse_ids(label).is_empty() || label.contains("://") || label.starts_with("//") {
             cite
         } else if cite.is_empty() {
             label.to_string()
@@ -308,9 +314,9 @@ regex_fn!(
 regex_fn!(id_or_range_re, r"[Ss](\d+)(?:\s*[-–]\s*[Ss](\d+))?");
 regex_fn!(
     markdown_link_re,
-    r#"!?\[([^\[\]]*)\]\(\s*<?(https?://(?:[^\s()<>]|\([^\s()]*\))+)>?(?:\s+"[^"]*")?\s*\)"#
+    r#"!?\[([^\[\]]*)\]\(\s*(?:<([^<>]+)>|((?:[^\s()<>]|\([^\s()]*\))+))(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)"#
 );
-regex_fn!(bare_url_re, r"https?://[^\s<>\[\]]+");
+regex_fn!(bare_url_re, r"(?i)https?://[^\s<>\[\]]+");
 
 #[cfg(test)]
 mod tests {
@@ -430,5 +436,54 @@ mod tests {
         let cards = cards();
         let report = bind_and_verify_citations("Nothing cited.", &SourceCatalog::new(&cards));
         assert_eq!(report.markdown, "Nothing cited.");
+    }
+
+    #[test]
+    fn strips_uppercase_scheme_relative_and_non_http_markdown_links() {
+        let cards = cards();
+        let catalog = SourceCatalog::new(&cards);
+        let body = "Catalog [valid](HTTPS://a.test/one). \
+            Bad [upper](HTTPS://evil.test/x), [proto](//evil.test/y), \
+            [js](javascript:alert(1)), [mail](mailto:a@b.test), \
+            bare HTTPS://evil.test/bare and <HTTP://evil.test/angle>.";
+        let report = bind_and_verify_citations(body, &catalog);
+        let (text, sources) = report.markdown.split_once("\n\n## Sources").unwrap();
+
+        assert_eq!(report.cited_ids, ["S1"]);
+        assert_eq!(
+            report.removed_urls,
+            [
+                "HTTPS://evil.test/x",
+                "//evil.test/y",
+                "javascript:alert(1)",
+                "mailto:a@b.test",
+                "HTTPS://evil.test/bare",
+                "HTTP://evil.test/angle",
+            ]
+            .map(String::from)
+            .into()
+        );
+        // Visible link labels survive while uncataloged destinations are removed.
+        for label in ["valid", "upper", "proto", "js", "mail"] {
+            assert!(text.contains(label), "missing label {label} in {text}");
+        }
+        for bad in ["evil.test", "javascript:", "mailto:"] {
+            assert!(
+                !report.markdown.contains(bad),
+                "leaked {bad} in {}",
+                report.markdown
+            );
+        }
+        // Independent check: every Markdown link destination in the output belongs to the catalog.
+        let any_md_link = Regex::new(r"\]\(([^)]+)\)").unwrap();
+        let catalog_urls: BTreeSet<String> = cards.iter().map(|c| url_key(&c.url)).collect();
+        for cap in any_md_link.captures_iter(&report.markdown) {
+            let dest = &cap[1];
+            assert!(
+                catalog_urls.contains(&url_key(dest)),
+                "non-catalog destination survived: {dest}"
+            );
+        }
+        assert_eq!(urls(text), urls(sources));
     }
 }

@@ -122,20 +122,32 @@ pub struct PackLimits {
 
 struct Packer {
     used_tokens: usize,
+    max_sources: usize,
     works: HashSet<String>,
     cards: Vec<SourceCard>,
 }
 
 impl Packer {
-    fn new(prompt_tokens: usize) -> Self {
+    fn new(prompt_tokens: usize, max_sources: usize) -> Self {
         Self {
             used_tokens: prompt_tokens,
+            max_sources,
             works: HashSet::new(),
             cards: Vec::new(),
         }
     }
 
     fn try_add(&mut self, card: SourceCard, max_tokens: usize) -> bool {
+        if self.cards.len() >= self.max_sources {
+            return false;
+        }
+        if card
+            .work_id
+            .as_ref()
+            .is_some_and(|work| self.works.contains(work))
+        {
+            return false;
+        }
         // Two tokens cover the blank line between cards.
         let cost = estimate_tokens(&format_source_cards(std::slice::from_ref(&card))) + 2;
         if self.used_tokens + cost > max_tokens {
@@ -150,15 +162,8 @@ impl Packer {
     /// Add varied cards, one per work, until the target is full.
     fn fill(&mut self, cards: &[SourceCard], limits: PackLimits, settings: &Settings) {
         for card in ordered_source_cards(cards, settings) {
-            if self.cards.len() >= limits.max_sources {
+            if self.cards.len() >= self.max_sources {
                 break;
-            }
-            let known_work = card
-                .work_id
-                .as_ref()
-                .is_some_and(|work| self.works.contains(work));
-            if known_work {
-                continue;
             }
             // One card may pass the target, so that a small budget still gets some evidence.
             let max_tokens = if self.cards.is_empty() {
@@ -178,7 +183,7 @@ pub fn pack_source_cards(
     limits: PackLimits,
     settings: &Settings,
 ) -> Vec<SourceCard> {
-    let mut packer = Packer::new(prompt_tokens);
+    let mut packer = Packer::new(prompt_tokens, limits.max_sources);
     packer.fill(cards, limits, settings);
     packer.cards
 }
@@ -199,19 +204,17 @@ pub(crate) fn final_limits(settings: &Settings) -> PackLimits {
     }
 }
 
-/// Every id a claim or conflict cites, in order.
-fn referenced_ids(packets: &[LaneSummaryPacket]) -> Vec<&str> {
-    let mut ids: Vec<&str> = Vec::new();
-    for packet in packets {
-        let claims = packet.synthesis.claims.iter().map(|c| &c.source_ids);
-        let conflicts = packet.synthesis.conflicts.iter().map(|c| &c.source_ids);
-        for id in claims.chain(conflicts).flatten() {
-            if !ids.contains(&id.as_str()) {
-                ids.push(id);
-            }
-        }
-    }
-    ids
+/// Every id a claim or conflict cites.
+fn referenced_ids(packets: &[LaneSummaryPacket]) -> HashSet<&str> {
+    packets
+        .iter()
+        .flat_map(|packet| {
+            let claims = packet.synthesis.claims.iter().map(|c| &c.source_ids);
+            let conflicts = packet.synthesis.conflicts.iter().map(|c| &c.source_ids);
+            claims.chain(conflicts).flatten()
+        })
+        .map(String::as_str)
+        .collect()
 }
 
 fn unique_cards(packets: &[LaneSummaryPacket]) -> Vec<SourceCard> {
@@ -232,11 +235,12 @@ fn hydrate_evidence(
     settings: &Settings,
 ) -> Vec<SourceCard> {
     let referenced = referenced_ids(packets);
-    let is_referenced = |card: &SourceCard| matches!(&card.source_id, Some(id) if referenced.contains(&id.as_str()));
+    let is_referenced =
+        |card: &SourceCard| matches!(&card.source_id, Some(id) if referenced.contains(id.as_str()));
     let (cited, others): (Vec<_>, Vec<_>) =
         unique_cards(packets).into_iter().partition(is_referenced);
 
-    let mut packer = Packer::new(prompt_tokens);
+    let mut packer = Packer::new(prompt_tokens, limits.max_sources);
     let mut left_out = 0;
     for card in ordered_source_cards(&cited, settings) {
         if !packer.try_add(card, limits.hard_max_tokens) {
@@ -601,4 +605,92 @@ fn group_for_merge(
         }
     }
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::domain::{Claim, EvidenceType};
+
+    fn source_card(id: &str, url: &str, work_id: Option<&str>, score: i32) -> SourceCard {
+        SourceCard {
+            lane_name: "L".into(),
+            lane_goal: "g".into(),
+            url: url.into(),
+            title: Some(format!("Title {id}")),
+            source_query: None,
+            source_kind: "web".into(),
+            distilled_text: format!("Measured result from {id}."),
+            relevance_score: score,
+            discoveries: vec![],
+            published_date: None,
+            work_id: work_id.map(str::to_owned),
+            source_id: Some(id.into()),
+        }
+    }
+
+    #[test]
+    fn hydrate_evidence_enforces_max_sources_and_work_dedup_on_cited_cards() {
+        let env = HashMap::from([
+            ("SYNTHESIS_MERGE_MAX_SOURCES".into(), "1".into()),
+            ("SYNTHESIS_FINAL_MAX_SOURCES".into(), "1".into()),
+        ]);
+        let settings = Settings::from_env_map(&env);
+        let packet = LaneSummaryPacket {
+            lane_name: "L".into(),
+            lane_goal: "g".into(),
+            synthesis: LaneSynthesis {
+                summary: "s".into(),
+                claims: vec![Claim {
+                    claim: "c".into(),
+                    source_ids: vec!["S1".into(), "S2".into()],
+                    evidence_type: EvidenceType::Measurement,
+                    caveat: None,
+                }],
+                conflicts: vec![],
+                sources: vec![],
+                gaps: vec![],
+            },
+            cards: vec![
+                source_card("S1", "https://a.test/1", Some("w1"), 90),
+                source_card("S2", "https://b.test/2", Some("w2"), 80),
+                source_card("S3", "https://c.test/3", Some("w3"), 100),
+            ],
+        };
+
+        let merged = hydrate_evidence(
+            std::slice::from_ref(&packet),
+            100,
+            merge_limits(&settings),
+            &settings,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].source_id.as_deref(), Some("S1"));
+
+        let final_cards = hydrate_evidence(
+            std::slice::from_ref(&packet),
+            100,
+            final_limits(&settings),
+            &settings,
+        );
+        assert_eq!(final_cards.len(), 1);
+        assert_eq!(final_cards[0].source_id.as_deref(), Some("S1"));
+
+        // Cited duplicate versions of one work also collapse to one card under work_id dedup.
+        let mut dup_packet = packet.clone();
+        dup_packet.cards[1].work_id = Some("w1".into());
+        let wide_limits = PackLimits {
+            target_tokens: 50_000,
+            hard_max_tokens: 50_000,
+            max_sources: 5,
+        };
+        let deduped = hydrate_evidence(&[dup_packet], 100, wide_limits, &settings);
+        let ids: Vec<&str> = deduped
+            .iter()
+            .filter_map(|c| c.source_id.as_deref())
+            .collect();
+        assert_eq!(ids, ["S1", "S3"]);
+    }
 }
