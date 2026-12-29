@@ -13,7 +13,7 @@ fn protected_token_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(?:\d{2,4}[a-z0-9-]*|[a-z]+[0-9][a-z0-9-]*|vs|versus|compare|comparison|review|reviews|reddit|forum|blog|youtube|podcast|interview|problem|problems|issue|issues|complaint|complaints|failure|failures|reliability|durability|battery|noise|quiet|loud|warranty|return|new|old|latest|best|worst|near|local|cheap|premium|budget|under|over|with|without|for|against|not)\b",
+            r"(?i)\b(?:\d{2,4}[a-z0-9-]*|[a-z]+[0-9][a-z0-9-]*|vs|versus|compare|comparison|review|reviews|reddit|forum|blog|youtube|podcast|interview|problem|problems|issue|issues|complaint|complaints|failure|failures|reliability|durability|battery|noise|quiet|loud|warranty|return|new|old|latest|best|worst|near|local|cheap|premium|budget|under|over|with|without|for|against|not|no|never|except|exclude|excluding)\b",
         )
         .expect("valid protected token regex")
     })

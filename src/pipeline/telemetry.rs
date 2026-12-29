@@ -10,6 +10,7 @@ use serde::Serialize;
 use tracing::warn;
 
 use crate::constants::RETRIEVAL_TELEMETRY_FILENAME;
+use crate::domain::QueryPurpose;
 use crate::pipeline::crawl::PageReader;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -36,6 +37,8 @@ pub enum SelectionReason {
     Ranked,
     /// Took the place of a page that could not be read.
     Backfill,
+    /// Another URL of a work whose better version could not be read.
+    AlternateVersion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,6 +50,9 @@ pub enum StopReason {
     NoReadableEvidence,
     RefinementFailed,
     NoNewQueries,
+    /// The refiner judged that the evidence answers the lane's goal.
+    AdequateSupport,
+    NoNewLead,
     RoundLimit,
 }
 
@@ -78,6 +84,8 @@ pub enum TelemetryEvent<'a> {
         /// Position of this page in each result list that found it.
         candidate_ranks: Vec<usize>,
         selection_reason: SelectionReason,
+        /// Kinds of evidence this page was wanted for.
+        purposes: &'a [QueryPurpose],
         reader: Option<PageReader>,
         extraction: Option<&'a str>,
         usable_evidence: bool,

@@ -538,6 +538,7 @@ pub fn parse_reddit_cli_search_json(
                 snippet,
                 markdown: None,
                 html: None,
+                author: None,
                 published_date,
             });
         }
@@ -611,6 +612,7 @@ pub fn parse_reddit_oauth_search_json(
                 snippet,
                 markdown: None,
                 html: None,
+                author: None,
                 published_date: None,
             });
         }

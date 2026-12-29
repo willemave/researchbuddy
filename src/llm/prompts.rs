@@ -1,11 +1,11 @@
 //! Prompt builders for lane planning, refinement, synthesis, follow-up, and summarization.
 
-use crate::domain::{FollowupMemory, SourceCard};
+use crate::domain::{FollowupMemory, QueryPurpose, SourceCard};
 use crate::text::{format_source_cards, ResearchProfile};
 
 pub const LANE_PLANNER_SYSTEM_PROMPT: &str = "You are a research planner. Break the user's prompt into 8-10 independent research lanes when the prompt supports it. Each lane must include a short name, a clear goal, and 3 highly differentiated seed search queries. Lanes should cover source diversity, competing viewpoints, first-hand experience, expert analysis, and unresolved gaps. Avoid ecommerce/storefront pages unless they contribute unique primary information. Prefer natural-language queries over brittle site: filters. Overgenerate enough query coverage that a later dedupe pass can remove near-duplicates without collapsing search distribution.";
 
-pub const LANE_REFINER_SYSTEM_PROMPT: &str = "You are refining search queries for a specific research lane. Use the evidence snippets to propose 2-4 new, high-signal queries that expand coverage. Focus on evidence gaps, counterpoints, and richer source types. Avoid ecommerce storefronts, avoid brittle site: filters, and do not repeat existing queries. Overgenerate enough candidates that a later semantic dedupe pass can remove near-duplicates without losing distribution.";
+pub const LANE_REFINER_SYSTEM_PROMPT: &str = "You are refining search queries for a specific research lane. Read the passages found so far, then propose new, high-signal queries that would change or confirm the lane's answer. Go after open claims, counterevidence and source types the lane lacks. Avoid ecommerce storefronts, avoid brittle site: filters, and never repeat or reword a query that already ran.";
 
 pub const LANE_SYNTHESIZER_SYSTEM_PROMPT: &str = "You synthesize one research lane into a dense evidence summary. Use only the provided source cards. Preserve caveats and conflicts, and tie every claim to the Source IDs that support it.";
 
@@ -23,32 +23,74 @@ pub fn build_lane_planner_prompt(prompt: &str, profile: &ResearchProfile) -> Str
          Design research lanes for this request. Provide 3 seed queries per lane.\n\
          Queries inside a lane must intentionally span distinct evidence angles such as \
          hands-on reviews, complaints, comparisons, benchmarks, alternatives, edge cases, \
-         expert analysis, community discussion, and primary-source material.\n\n\
+         expert analysis, community discussion, and primary-source material.\n\
+         Give each query a purpose: primary_measurement, independent_replication, counterexample, \
+         firsthand_report or spec_or_filing when it looks for that kind of evidence, and general \
+         otherwise. Cover several purposes per lane.\n\
+         Set execution_mode to dependent only when a good second query needs a name, number or \
+         claim from the first results, such as finding a product and then its failure reports. \
+         Put the queries that find it first. Use parallel for direct lookups.\n\n\
          Prompt: {prompt}",
         profile.label, profile.planner_guidance
     )
 }
 
-pub fn build_lane_refiner_prompt(
-    prompt: &str,
-    lane_name: &str,
-    lane_goal: &str,
-    evidence_snippets: &str,
-    profile: &ResearchProfile,
-) -> String {
+/// What a lane knows when it plans its next searches.
+pub struct RefinementInput<'a> {
+    pub prompt: &'a str,
+    pub lane_name: &'a str,
+    pub lane_goal: &'a str,
+    pub executed_queries: &'a [String],
+    /// Purposes that a page read by this lane already serves.
+    pub covered_purposes: Vec<QueryPurpose>,
+    pub entities: &'a [String],
+    pub unresolved_claims: &'a [String],
+    /// Bounded excerpts, each with its source.
+    pub passages: &'a str,
+    pub max_queries: usize,
+}
+
+pub fn build_lane_refiner_prompt(input: &RefinementInput<'_>, profile: &ResearchProfile) -> String {
+    let list = |items: &[String]| match items {
+        [] => "(none)".to_string(),
+        items => format!("- {}", items.join("\n- ")),
+    };
+    let covered: Vec<String> = input
+        .covered_purposes
+        .iter()
+        .map(|purpose| purpose.as_str().to_string())
+        .collect();
     format!(
         "{LANE_REFINER_SYSTEM_PROMPT}\n\n\
          Research mode: {}\n\
          Mode guidance: {}\n\n\
-         Generate 2-4 new queries for this lane based on evidence.\n\
-         Assume the lane already spent its first 3 searches. Use the remaining search budget \
-         on the strongest unanswered directions, and intentionally spread queries across \
-         distinct evidence angles and source types.\n\n\
-         Prompt: {prompt}\n\
-         Lane: {lane_name}\n\
-         Goal: {lane_goal}\n\n\
-         Evidence:\n{evidence_snippets}",
-        profile.label, profile.refiner_guidance
+         Propose up to {} new queries for this lane, strongest first.\n\
+         - Give each query a purpose. Prefer purposes the lane has not covered.\n\
+         - Build queries from exact names, models, dates and claims in the passages.\n\
+         - List the entities and unresolved claims that the next round should keep in mind. Drop \
+         the ones that are now settled.\n\
+         - Set status to adequate_support when independent sources already answer the lane's goal, \
+         and to no_new_lead when the passages suggest nothing worth another search. Return no \
+         queries then. Otherwise set status to continue.\n\n\
+         Prompt: {}\n\
+         Lane: {}\n\
+         Goal: {}\n\n\
+         Queries already run:\n{}\n\n\
+         Purposes already covered:\n{}\n\n\
+         Entities found so far:\n{}\n\n\
+         Unresolved claims so far:\n{}\n\n\
+         Passages:\n{}",
+        profile.label,
+        profile.refiner_guidance,
+        input.max_queries,
+        input.prompt,
+        input.lane_name,
+        input.lane_goal,
+        list(input.executed_queries),
+        list(&covered),
+        list(input.entities),
+        list(input.unresolved_claims),
+        input.passages,
     )
 }
 

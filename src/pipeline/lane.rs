@@ -1,6 +1,6 @@
 //! One research lane: seed searches, page reads, then refinement rounds on what was found.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,7 +10,11 @@ use futures_util::future::join_all;
 use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
-use crate::domain::{LaneResult, LaneSpec, SearchQuery, SourceKind, UrlRecord, UrlStatus, UrlTask};
+use crate::domain::{
+    ExecutionMode, LaneResult, LaneSpec, QueryPurpose, RefinementStatus, SearchQuery, SourceKind,
+    UrlRecord, UrlStatus, UrlTask,
+};
+use crate::llm::RefinementInput;
 use crate::pipeline::crawl::read_page;
 use crate::pipeline::refinement::refine_lane_queries;
 use crate::pipeline::review::RunCtx;
@@ -20,12 +24,19 @@ use crate::pipeline::telemetry::{
 };
 use crate::providers::media::hackernews::search_hn_pages;
 use crate::providers::media::reddit::{reddit_search_available, search_reddit_pages};
-use crate::providers::search::{SearchAttempt, SearchPage};
-use crate::retrieval::{expand_queries, reconcile, RankedHit};
+use crate::providers::search::{SearchAttempt, SearchHit, SearchPage};
+use crate::retrieval::{expand_queries, rank_by_coverage, reconcile, CoveredHit, SentQuery};
 use crate::storage::{find_url_artifact, slugify};
-use crate::text::{shape_query, ResearchProfile};
+use crate::text::{distill_source_for_query, shape_query, ResearchProfile};
 
 const SEED_ROUND: usize = 0;
+/// Queries the refiner may suggest per round. The search budget may allow fewer.
+const MAX_QUERIES_PER_ROUND: usize = 4;
+/// Other URLs of a work to try when its best version cannot be read.
+const MAX_ALTERNATES: usize = 2;
+// Limits on what one refinement prompt quotes from the pages read so far.
+const PASSAGE_CHARS_PER_PAGE: usize = 1200;
+const PASSAGE_CHARS_TOTAL: usize = 16_000;
 
 pub(crate) struct LaneJob {
     pub(crate) lane: LaneSpec,
@@ -40,7 +51,10 @@ pub(crate) struct LaneJob {
 /// A search result this lane may read.
 struct Candidate {
     task: UrlTask,
-    canonical_url: String,
+    /// Canonical URLs and ids of the work.
+    keys: Vec<String>,
+    alternates: VecDeque<SearchHit>,
+    purposes: Vec<QueryPurpose>,
     round: usize,
     intent: String,
     reason: SelectionReason,
@@ -62,6 +76,36 @@ struct LaneRun<'a> {
     backfills_left: usize,
     /// Pages read with usable text.
     read: Vec<UrlTask>,
+    purposes_met: HashSet<QueryPurpose>,
+    executed_queries: Vec<String>,
+    /// What the last refinement asked to keep in mind.
+    entities: Vec<String>,
+    unresolved_claims: Vec<String>,
+}
+
+/// One search-then-read step of a dependent lane.
+#[derive(Debug, PartialEq, Eq)]
+struct Stage {
+    queries: usize,
+    /// Pages the lane may hold when the stage ends, so unused slots move to the next stage.
+    pages_by_end: usize,
+}
+
+impl Candidate {
+    /// Switch to the next URL of the same work, if there is one.
+    fn next_version(mut self) -> Option<Self> {
+        let hit = self.alternates.pop_front()?;
+        self.reason = SelectionReason::AlternateVersion;
+        self.task = UrlTask {
+            url: hit.url,
+            title: hit.title.or(self.task.title),
+            provider_markdown: hit.markdown,
+            provider_html: hit.html,
+            provider_snippet: hit.snippet,
+            ..self.task
+        };
+        Some(self)
+    }
 }
 
 pub(crate) async fn run_lane(ctx: &RunCtx<'_>, job: LaneJob) -> LaneResult {
@@ -76,6 +120,10 @@ pub(crate) async fn run_lane(ctx: &RunCtx<'_>, job: LaneJob) -> LaneResult {
         reserve: VecDeque::new(),
         backfills_left: url_budget,
         read: Vec::new(),
+        purposes_met: HashSet::new(),
+        executed_queries: Vec::new(),
+        entities: Vec::new(),
+        unresolved_claims: Vec::new(),
         job,
     };
     let stop_reason = if url_budget == 0 {
@@ -111,6 +159,47 @@ pub(crate) async fn run_lane(ctx: &RunCtx<'_>, job: LaneJob) -> LaneResult {
 
 impl LaneRun<'_> {
     async fn research(&mut self) -> StopReason {
+        // Without refinement no later query can depend on an earlier page.
+        match self.job.lane.execution_mode {
+            ExecutionMode::Dependent if self.job.refinement_rounds > 0 => {
+                self.research_in_stages().await
+            }
+            ExecutionMode::Dependent | ExecutionMode::Parallel => self.research_in_parallel().await,
+        }
+    }
+
+    /// Read each stage's pages before planning the next stage's queries.
+    async fn research_in_stages(&mut self) -> StopReason {
+        let stages = dependent_stages(
+            self.url_budget,
+            self.searches_left,
+            self.job.refinement_rounds,
+        );
+        for (round, stage) in stages.into_iter().enumerate() {
+            let queries = if round == SEED_ROUND {
+                let seeds = &self.job.lane.seed_queries;
+                seeds.iter().take(stage.queries).cloned().collect()
+            } else {
+                if self.searches_left == 0 {
+                    return StopReason::SearchBudgetUsed;
+                }
+                let pages = self.read.clone();
+                match self.next_queries(&pages, round, stage.queries).await {
+                    Ok(queries) => queries,
+                    Err(stop_reason) => return stop_reason,
+                }
+            };
+            let slots = stage.pages_by_end.saturating_sub(self.read.len());
+            if slots == 0 {
+                return StopReason::UrlBudgetFull;
+            }
+            let batch = self.search(&queries, slots, round).await.selected;
+            self.read_pages(batch).await;
+        }
+        StopReason::RoundLimit
+    }
+
+    async fn research_in_parallel(&mut self) -> StopReason {
         let settings = &self.ctx.deps.settings;
         // Without refinement there is nothing to hold searches or URLs back for.
         let (seed_budget, seed_count) = if self.job.refinement_rounds == 0 {
@@ -153,7 +242,6 @@ impl LaneRun<'_> {
         mut evidence_tasks: Vec<UrlTask>,
         unread: &mut Vec<Candidate>,
     ) -> StopReason {
-        let ctx = self.ctx;
         let targets = refinement_targets(self.url_budget);
         for (target, round) in targets
             .into_iter()
@@ -169,38 +257,10 @@ impl LaneRun<'_> {
             if budget_left == 0 {
                 return StopReason::UrlBudgetFull;
             }
-            let evidence = build_evidence_snippets(&evidence_tasks, &ctx.run_paths.markdown);
-            if evidence.trim().is_empty() {
-                return StopReason::NoReadableEvidence;
-            }
-
-            let refinement = refine_lane_queries(
-                &ctx.request.prompt,
-                &self.job.lane.name,
-                &self.job.lane.goal,
-                &evidence,
-                ctx.profile,
-                &ctx.deps.settings,
-                ctx.deps.llm.as_ref(),
-                Some(ctx.usage),
-                ctx.request.sub_agent_model.as_deref(),
-            )
-            .await;
-            let mut queries = match refinement {
-                Ok(refinement) => refinement.queries,
-                Err(err) => {
-                    warn!(
-                        "Lane {} refinement round {round} failed: {err:#}",
-                        self.job.lane.name
-                    );
-                    return StopReason::RefinementFailed;
-                }
+            let queries = match self.next_queries(&evidence_tasks, round, usize::MAX).await {
+                Ok(queries) => queries,
+                Err(stop_reason) => return stop_reason,
             };
-            queries.truncate(self.searches_left);
-            if queries.is_empty() {
-                return StopReason::NoNewQueries;
-            }
-
             let mut batch = self.search(&queries, budget_left, round).await.selected;
             if batch.is_empty() {
                 continue;
@@ -211,6 +271,92 @@ impl LaneRun<'_> {
             evidence_tasks.drain(..extra);
         }
         StopReason::RoundLimit
+    }
+
+    /// Ask for the queries of a refinement round, or say why the lane should stop.
+    async fn next_queries(
+        &mut self,
+        pages: &[UrlTask],
+        round: usize,
+        limit: usize,
+    ) -> Result<Vec<SearchQuery>, StopReason> {
+        let ctx = self.ctx;
+        let passages = self.attributed_passages(pages);
+        if passages.is_empty() {
+            return Err(StopReason::NoReadableEvidence);
+        }
+        let lane = &self.job.lane;
+        let input = RefinementInput {
+            prompt: &ctx.request.prompt,
+            lane_name: &lane.name,
+            lane_goal: &lane.goal,
+            executed_queries: &self.executed_queries,
+            covered_purposes: QueryPurpose::ALL
+                .into_iter()
+                .filter(|purpose| self.purposes_met.contains(purpose))
+                .collect(),
+            entities: &self.entities,
+            unresolved_claims: &self.unresolved_claims,
+            passages: &passages,
+            max_queries: limit.min(self.searches_left).min(MAX_QUERIES_PER_ROUND),
+        };
+        let refinement = refine_lane_queries(
+            &input,
+            ctx.profile,
+            &ctx.deps.settings,
+            ctx.deps.llm.as_ref(),
+            Some(ctx.usage),
+            ctx.request.sub_agent_model.as_deref(),
+        )
+        .await
+        .map_err(|err| {
+            warn!(
+                "Lane {} refinement round {round} failed: {err:#}",
+                lane.name
+            );
+            StopReason::RefinementFailed
+        })?;
+        self.entities = refinement.entities;
+        self.unresolved_claims = refinement.unresolved_claims;
+        match refinement.status {
+            RefinementStatus::AdequateSupport => Err(StopReason::AdequateSupport),
+            RefinementStatus::NoNewLead => Err(StopReason::NoNewLead),
+            RefinementStatus::Continue if refinement.queries.is_empty() => {
+                Err(StopReason::NoNewQueries)
+            }
+            RefinementStatus::Continue => Ok(refinement.queries),
+        }
+    }
+
+    /// The passages of each page that fit the lane's goal. When not all pages fit, the newest do.
+    fn attributed_passages(&self, pages: &[UrlTask]) -> String {
+        let ctx = self.ctx;
+        let mut entries = Vec::new();
+        let mut used = 0;
+        for task in pages.iter().rev() {
+            let Some(raw) = stored_text(task, &ctx.run_paths.markdown) else {
+                continue;
+            };
+            let passages = distill_source_for_query(
+                &raw,
+                &ctx.request.prompt,
+                &self.job.lane.goal,
+                PASSAGE_CHARS_PER_PAGE,
+            );
+            let entry = format!(
+                "## {}\nURL: {}\nFound by: {}\n\n{passages}",
+                task.title.as_deref().unwrap_or("(untitled)"),
+                task.url,
+                task.source_query
+            );
+            used += entry.chars().count();
+            if used > PASSAGE_CHARS_TOTAL {
+                break;
+            }
+            entries.push(entry);
+        }
+        entries.reverse();
+        entries.join("\n\n")
     }
 
     /// Run one round of searches and claim the best `url_budget` results for this lane.
@@ -253,6 +399,9 @@ impl LaneRun<'_> {
                 requests_sent: 0,
             };
         }
+
+        self.executed_queries
+            .extend(queries.iter().map(|q| q.query.trim().to_string()));
 
         let limit = search_result_request_size(url_budget, settings);
         let use_categories = is_seed_round && ctx.deps.search_provider.supports_categories();
@@ -317,13 +466,22 @@ impl LaneRun<'_> {
         ctx.searches.record_discoveries(&self.job.lane.name, &pages);
         let ranked = reconcile(&pages, &ctx.searches.claimed(), usize::MAX);
         let candidate_count = ranked.len();
+        let sent: Vec<SentQuery> = web_queries
+            .iter()
+            .zip(queries)
+            .map(|(sent, planned)| SentQuery {
+                sent: sent.trim(),
+                planned,
+            })
+            .collect();
+        let ranked = rank_by_coverage(ranked, &sent, &self.purposes_met);
         let mut selected = Vec::new();
         let mut leftover = VecDeque::new();
         for hit in ranked {
             let candidate = self.candidate(hit, round, queries, &web_queries);
             if selected.len() == url_budget {
                 leftover.push_back(candidate);
-            } else if ctx.searches.claim(&candidate.canonical_url) {
+            } else if ctx.searches.claim(&candidate.keys) {
                 selected.push(candidate);
             }
         }
@@ -390,7 +548,7 @@ impl LaneRun<'_> {
 
     fn candidate(
         &self,
-        ranked: RankedHit,
+        CoveredHit { ranked, purposes }: CoveredHit,
         round: usize,
         queries: &[SearchQuery],
         web_queries: &[String],
@@ -409,7 +567,9 @@ impl LaneRun<'_> {
             .map_or(&self.job.lane.goal, |i| &queries[i].rationale)
             .clone();
         Candidate {
-            canonical_url: ranked.canonical_url,
+            keys: ranked.keys,
+            alternates: ranked.alternates.into_iter().take(MAX_ALTERNATES).collect(),
+            purposes,
             round,
             intent,
             reason: SelectionReason::Ranked,
@@ -423,25 +583,34 @@ impl LaneRun<'_> {
                 provider_html: ranked.hit.html,
                 provider_snippet: ranked.hit.snippet,
                 published_date: ranked.hit.published_date,
+                work_id: ranked.work_id,
                 fused_score: ranked.fusion_score,
                 discoveries,
             },
         }
     }
 
-    /// Read pages, replacing each one that fails with the next best unused result.
+    /// Read pages. One that fails is replaced by another URL of the same work, or else by the
+    /// next best unused result.
     async fn read_pages(&mut self, mut batch: Vec<Candidate>) -> Vec<UrlTask> {
         let mut read = Vec::new();
         while !batch.is_empty() {
             let usable = read_batch(self.ctx, &batch).await;
-            let failed = usable.iter().filter(|ok| !**ok).count();
-            read.extend(
-                batch
-                    .into_iter()
-                    .zip(usable)
-                    .filter_map(|(candidate, ok)| ok.then_some(candidate.task)),
-            );
-            batch = self.take_backfill(failed);
+            let mut alternates = Vec::new();
+            let mut lost = 0;
+            for (candidate, ok) in batch.into_iter().zip(usable) {
+                if ok {
+                    self.purposes_met.extend(&candidate.purposes);
+                    read.push(candidate.task);
+                } else if let Some(alternate) = candidate.next_version() {
+                    alternates.push(alternate);
+                } else {
+                    lost += 1;
+                }
+            }
+            self.admit(&alternates);
+            batch = alternates;
+            batch.extend(self.take_backfill(lost));
         }
         self.read.extend(read.iter().cloned());
         read
@@ -454,7 +623,7 @@ impl LaneRun<'_> {
             let Some(mut candidate) = self.reserve.pop_front() else {
                 break;
             };
-            if self.ctx.searches.claim(&candidate.canonical_url) {
+            if self.ctx.searches.claim(&candidate.keys) {
                 candidate.reason = SelectionReason::Backfill;
                 taken.push(candidate);
             }
@@ -510,6 +679,7 @@ async fn read_batch(ctx: &RunCtx<'_>, batch: &[Candidate]) -> Vec<bool> {
                 url: &task.url,
                 candidate_ranks: task.discoveries.iter().map(|d| d.rank).collect(),
                 selection_reason: candidate.reason,
+                purposes: &candidate.purposes,
                 reader: page.map(|p| p.reader),
                 extraction: page.and_then(|p| p.extraction),
                 usable_evidence: page.is_some(),
@@ -540,6 +710,22 @@ fn native_queries(
         .take(count)
         .map(|q| q.query.trim().to_string())
         .filter(|q| !q.is_empty())
+        .collect()
+}
+
+/// 2+1+1 queries and 40/30/30% of the pages, over fewer stages when a budget is smaller.
+fn dependent_stages(url_budget: usize, searches: usize, refinement_rounds: usize) -> Vec<Stage> {
+    let count = searches.min(refinement_rounds + 1).min(3);
+    let seeds = (searches + 1).saturating_sub(count).min(2);
+    (0..count)
+        .map(|idx| Stage {
+            queries: if idx == 0 { seeds } else { 1 },
+            pages_by_end: match idx {
+                _ if idx + 1 == count => url_budget,
+                0 => (url_budget * 4).div_ceil(10),
+                _ => (url_budget * 7).div_ceil(10),
+            },
+        })
         .collect()
 }
 
@@ -621,21 +807,11 @@ pub(crate) fn lane_targets_hn(lane: &LaneSpec, queries: &[SearchQuery]) -> bool 
         || queries.iter().any(|q| mentions_hn(&q.query))
 }
 
-fn build_evidence_snippets(url_tasks: &[UrlTask], markdown_dir: &Path) -> String {
-    let mut snippets = Vec::new();
-    for task in url_tasks {
-        let Some(path) = find_url_artifact(markdown_dir, &task.url, ".md", task.title.as_deref())
-        else {
-            continue;
-        };
-        let raw = fs::read_to_string(path).unwrap_or_default();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        snippets.push(format!("URL: {}\n{trimmed}", task.url));
-    }
-    snippets.join("\n\n")
+fn stored_text(task: &UrlTask, markdown_dir: &Path) -> Option<String> {
+    let path = find_url_artifact(markdown_dir, &task.url, ".md", task.title.as_deref())?;
+    let raw = fs::read_to_string(path).ok()?;
+    let text = raw.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 fn build_lane_markdown(lane: &LaneSpec, url_tasks: &[UrlTask], markdown_dir: &Path) -> String {
@@ -645,17 +821,31 @@ fn build_lane_markdown(lane: &LaneSpec, url_tasks: &[UrlTask], markdown_dir: &Pa
         String::new(),
     ];
     for task in url_tasks {
-        let Some(path) = find_url_artifact(markdown_dir, &task.url, ".md", task.title.as_deref())
-        else {
+        let Some(text) = stored_text(task, markdown_dir) else {
             continue;
         };
-        let raw = fs::read_to_string(path).unwrap_or_default();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
         let title = task.title.as_deref().unwrap_or("(untitled)");
-        parts.push(format!("## {title}\nURL: {}\n\n{trimmed}\n", task.url));
+        parts.push(format!("## {title}\nURL: {}\n\n{text}\n", task.url));
     }
     parts.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependent_stages_fit_any_budget() {
+        let stages = |urls, searches, rounds| -> Vec<(usize, usize)> {
+            dependent_stages(urls, searches, rounds)
+                .into_iter()
+                .map(|s| (s.queries, s.pages_by_end))
+                .collect()
+        };
+        assert_eq!(stages(10, 5, 3), [(2, 4), (1, 7), (1, 10)]);
+        assert_eq!(stages(10, 3, 3), [(1, 4), (1, 7), (1, 10)]);
+        assert_eq!(stages(10, 5, 1), [(2, 4), (1, 10)]);
+        assert_eq!(stages(10, 1, 3), [(1, 10)]);
+        assert_eq!(stages(10, 0, 3), []);
+    }
 }

@@ -1,9 +1,10 @@
 //! Optional last search pass (`SYNTHESIS_GAP_CLOSURE_ENABLED`) for gaps the lanes report.
 
+use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::domain::{LaneRefinement, LaneResult, LaneSpec};
-use crate::llm::{build_gap_closure_prompt, lane_refinement_schema, ModelTier};
+use crate::domain::{ExecutionMode, LaneResult, LaneSpec, SearchQuery};
+use crate::llm::{build_gap_closure_prompt, query_list_schema, ModelTier};
 use crate::pipeline::lane::{run_lane, LaneJob};
 use crate::pipeline::review::RunCtx;
 use crate::pipeline::synthesis::{format_child_summaries, LaneSummaryPacket, SynthesisCtx};
@@ -11,6 +12,11 @@ use crate::pipeline::synthesis::{format_child_summaries, LaneSummaryPacket, Synt
 // One small batch on top of the run's own search and URL budgets.
 const MAX_QUERIES: usize = 4;
 const MAX_URLS: usize = 8;
+
+#[derive(Deserialize)]
+struct GapQueries {
+    queries: Vec<SearchQuery>,
+}
 
 /// Search for the most important open gaps across lanes. `None` when nothing was found.
 pub(crate) async fn close_gaps(
@@ -26,13 +32,8 @@ pub(crate) async fn close_gaps(
         &format_child_summaries(summaries),
         MAX_QUERIES,
     );
-    let plan: LaneRefinement = match synthesis
-        .structured(
-            "GapClosure",
-            prompt,
-            lane_refinement_schema(),
-            ModelTier::Fast,
-        )
+    let plan: GapQueries = match synthesis
+        .structured("GapClosure", prompt, query_list_schema(), ModelTier::Fast)
         .await
     {
         Ok(plan) => plan,
@@ -51,6 +52,7 @@ pub(crate) async fn close_gaps(
             goal: "Answer questions the other lanes left open".to_string(),
             seed_queries,
             url_budget: Some(MAX_URLS),
+            execution_mode: ExecutionMode::Parallel,
         },
         reddit_fallback: false,
         hn_fallback: false,

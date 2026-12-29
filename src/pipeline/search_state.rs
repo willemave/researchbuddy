@@ -25,9 +25,10 @@ struct SearchKey {
 #[derive(Default)]
 pub(crate) struct SharedSearchState {
     sent: Mutex<HashMap<SearchKey, Arc<OnceCell<SearchPage>>>>,
-    /// Canonical URLs already taken by a lane.
+    /// Keys (URLs and work ids) of every work already taken by a lane.
     claimed: Mutex<HashSet<String>>,
-    discoveries_by_url: Mutex<HashMap<String, Vec<Discovery>>>,
+    /// Each work is listed under all of its keys.
+    discoveries_by_key: Mutex<HashMap<String, Vec<Discovery>>>,
     errors: Mutex<Vec<String>>,
     successes: AtomicUsize,
 }
@@ -45,37 +46,46 @@ impl SharedSearchState {
             .then(|| format!("all {} search request(s) failed ({sample})", errors.len()))
     }
 
-    /// Record which lane found each URL, including URLs no lane goes on to read.
+    /// Record which lane found each work, including works no lane goes on to read.
     pub(crate) fn record_discoveries(&self, lane: &str, pages: &[SearchPage]) {
         let ranked = reconcile(pages, &HashSet::new(), usize::MAX);
         let mut ledger = self
-            .discoveries_by_url
+            .discoveries_by_key
             .lock()
             .expect("discoveries lock poisoned");
         for hit in &ranked {
-            let entry = ledger.entry(hit.canonical_url.clone()).or_default();
-            for found in &hit.discoveries {
-                let known = entry.iter().any(|d| {
-                    d.provider == found.provider
-                        && d.query == found.query
-                        && d.lane.as_deref() == Some(lane)
-                });
-                if !known {
-                    entry.push(Discovery {
-                        lane: Some(lane.to_string()),
-                        ..found.clone()
-                    });
+            let mut entry: Vec<Discovery> = Vec::new();
+            let known = hit.keys.iter().filter_map(|key| ledger.get(key)).flatten();
+            let found = hit.discoveries.iter().map(|found| Discovery {
+                lane: Some(lane.to_string()),
+                ..found.clone()
+            });
+            for discovery in known.cloned().chain(found) {
+                let same = |d: &Discovery| {
+                    d.provider == discovery.provider
+                        && d.query == discovery.query
+                        && d.lane == discovery.lane
+                        && d.url == discovery.url
+                };
+                if !entry.iter().any(same) {
+                    entry.push(discovery);
                 }
+            }
+            for key in &hit.keys {
+                ledger.insert(key.clone(), entry.clone());
             }
         }
     }
 
-    pub(crate) fn discoveries_for(&self, url: &str) -> Vec<Discovery> {
-        let key = canonical_url(url).unwrap_or_else(|| url.to_string());
-        self.discoveries_by_url
+    pub(crate) fn discoveries_for(&self, url: &str, work_id: Option<&str>) -> Vec<Discovery> {
+        let ledger = self
+            .discoveries_by_key
             .lock()
-            .expect("discoveries lock poisoned")
-            .get(&key)
+            .expect("discoveries lock poisoned");
+        // A later search may have found the work under its id but not under this URL.
+        work_id
+            .and_then(|id| ledger.get(id))
+            .or_else(|| ledger.get(&canonical_url(url)?))
             .cloned()
             .unwrap_or_default()
     }
@@ -84,12 +94,14 @@ impl SharedSearchState {
         self.claimed.lock().expect("claimed lock poisoned").clone()
     }
 
-    /// True when no lane had this URL yet. The caller then owns it.
-    pub(crate) fn claim(&self, canonical_url: &str) -> bool {
-        self.claimed
-            .lock()
-            .expect("claimed lock poisoned")
-            .insert(canonical_url.to_string())
+    /// True when no lane had this work yet, under any of its keys. The caller then owns it.
+    pub(crate) fn claim(&self, keys: &[String]) -> bool {
+        let mut claimed = self.claimed.lock().expect("claimed lock poisoned");
+        if keys.iter().any(|key| claimed.contains(key)) {
+            return false;
+        }
+        claimed.extend(keys.iter().cloned());
+        true
     }
 
     fn cell(&self, key: SearchKey) -> Arc<OnceCell<SearchPage>> {

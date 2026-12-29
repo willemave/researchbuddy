@@ -1,0 +1,182 @@
+//! Prefer results that serve a kind of evidence the lane does not have yet.
+
+use std::collections::HashSet;
+
+use super::RankedHit;
+use crate::domain::{QueryPurpose, SearchQuery};
+
+/// Enough to lift a result past every other single match on its page of ten (1/70 against 1/61),
+/// but never past one that two queries agree on (2/70).
+const UNMET_PURPOSE_BONUS: f64 = 1.25;
+
+/// A planned query and the text sent for it, which may carry a suffix.
+pub struct SentQuery<'a> {
+    pub sent: &'a str,
+    pub planned: &'a SearchQuery,
+}
+
+pub struct CoveredHit {
+    pub ranked: RankedHit,
+    /// Specific purposes this result is relevant to. `General` is never listed.
+    pub purposes: Vec<QueryPurpose>,
+}
+
+/// Reorder results greedily. A purpose counts as met once a chosen result serves it.
+pub fn rank_by_coverage(
+    ranked: Vec<RankedHit>,
+    queries: &[SentQuery<'_>],
+    met: &HashSet<QueryPurpose>,
+) -> Vec<CoveredHit> {
+    let mut met = met.clone();
+    let mut remaining: Vec<CoveredHit> = ranked
+        .into_iter()
+        .map(|ranked| CoveredHit {
+            purposes: purposes_served(&ranked, queries),
+            ranked,
+        })
+        .collect();
+    let mut ordered = Vec::with_capacity(remaining.len());
+    while remaining
+        .iter()
+        .any(|hit| hit.purposes.iter().any(|p| !met.contains(p)))
+    {
+        let score = |hit: &CoveredHit| {
+            let adds_purpose = hit.purposes.iter().any(|p| !met.contains(p));
+            hit.ranked.priority
+                * if adds_purpose {
+                    UNMET_PURPOSE_BONUS
+                } else {
+                    1.0
+                }
+        };
+        // `max_by` keeps the last of equals, so go backwards to keep the earliest.
+        let best = (0..remaining.len())
+            .rev()
+            .max_by(|&a, &b| score(&remaining[a]).total_cmp(&score(&remaining[b])))
+            .expect("remaining is not empty");
+        let hit = remaining.remove(best);
+        met.extend(&hit.purposes);
+        ordered.push(hit);
+    }
+    ordered.append(&mut remaining);
+    ordered
+}
+
+fn purposes_served(hit: &RankedHit, queries: &[SentQuery<'_>]) -> Vec<QueryPurpose> {
+    let mut purposes = Vec::new();
+    for query in queries {
+        let purpose = query.planned.purpose;
+        let found = hit
+            .discoveries
+            .iter()
+            .any(|d| d.query == query.sent || d.query == query.planned.query.trim());
+        if purpose != QueryPurpose::General
+            && !purposes.contains(&purpose)
+            && found
+            && is_relevant(hit, &query.planned.query)
+        {
+            purposes.push(purpose);
+        }
+    }
+    purposes
+}
+
+/// The result must name every year and model number of the query, and a third of its other words.
+fn is_relevant(hit: &RankedHit, query: &str) -> bool {
+    const TEXT_CHARS: usize = 4000;
+    let hit = &hit.hit;
+    let text: String = [&hit.title, &hit.published_date, &hit.snippet, &hit.markdown]
+        .into_iter()
+        .flatten()
+        .flat_map(|part| part.chars().take(TEXT_CHARS).chain([' ']))
+        .collect();
+    let found = terms(&text);
+    let (exact, words): (Vec<_>, Vec<_>) = terms(query)
+        .into_iter()
+        .filter(|t| t.len() > 3 || t.contains(|c: char| c.is_ascii_digit()))
+        .partition(|t| t.contains(|c: char| c.is_ascii_digit()));
+    let shared = words.iter().filter(|w| found.contains(*w)).count();
+    exact.iter().all(|t| found.contains(t)) && shared * 3 >= words.len()
+}
+
+/// Lowercase words, with hyphens closed up (`WH-1000XM5` is `wh1000xm5`) and plurals cut.
+fn terms(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .replace('-', "")
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.strip_suffix('s').unwrap_or(w).to_string())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::search::{SearchHit, SearchPage, SearchUsage};
+    use crate::retrieval::reconcile;
+
+    fn page(query: &str, hits: &[(&str, &str)]) -> SearchPage {
+        SearchPage {
+            provider: "exa".into(),
+            query: query.into(),
+            hits: hits
+                .iter()
+                .map(|(url, title)| SearchHit {
+                    url: (*url).into(),
+                    title: Some((*title).into()),
+                    ..Default::default()
+                })
+                .collect(),
+            usage: SearchUsage::default(),
+        }
+    }
+
+    #[test]
+    fn an_unmet_purpose_goes_first_only_when_the_result_matches_the_query() {
+        let general = SearchQuery {
+            query: "quiet dishwasher".into(),
+            rationale: String::new(),
+            purpose: QueryPurpose::General,
+        };
+        let counter = SearchQuery {
+            query: "Bosch 800 dishwasher 2025 failures".into(),
+            rationale: String::new(),
+            purpose: QueryPurpose::Counterexample,
+        };
+        let pages = [
+            page(
+                &general.query,
+                &[("https://a.test/", "Guide"), ("https://b.test/", "Top ten")],
+            ),
+            page(
+                &counter.query,
+                &[
+                    ("https://old.test/", "Bosch 800 dishwasher failures in 2019"),
+                    ("https://new.test/", "Bosch 800 dishwasher failure, 2025"),
+                ],
+            ),
+        ];
+        let queries = [&general, &counter].map(|planned| SentQuery {
+            sent: &planned.query,
+            planned,
+        });
+        let order = |met: &[QueryPurpose]| -> Vec<String> {
+            let ranked = reconcile(&pages, &HashSet::new(), usize::MAX);
+            rank_by_coverage(ranked, &queries, &met.iter().copied().collect())
+                .into_iter()
+                .map(|hit| hit.ranked.hit.url)
+                .collect()
+        };
+        assert_eq!(order(&[])[0], "https://new.test/");
+        // Once the lane has read a counterexample, plain rank decides again.
+        assert_eq!(
+            order(&[QueryPurpose::Counterexample]),
+            [
+                "https://a.test/",
+                "https://old.test/",
+                "https://b.test/",
+                "https://new.test/"
+            ]
+        );
+    }
+}

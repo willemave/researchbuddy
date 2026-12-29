@@ -748,6 +748,7 @@ fn log_usage_snapshot(snapshot: &UsageSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::ExecutionMode;
 
     #[test]
     fn allocates_lane_and_search_budgets_fairly() {
@@ -757,12 +758,14 @@ mod tests {
                 goal: "g".into(),
                 seed_queries: vec![],
                 url_budget: Some(10),
+                execution_mode: ExecutionMode::Parallel,
             },
             LaneSpec {
                 name: "B".into(),
                 goal: "g".into(),
                 seed_queries: vec![],
                 url_budget: Some(30),
+                execution_mode: ExecutionMode::Parallel,
             },
         ];
         let allocated = allocate_lane_budgets(lanes, 20);

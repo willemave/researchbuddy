@@ -104,6 +104,7 @@ fn merge_lane_cluster(cluster: Vec<LaneSpec>, settings: &Settings) -> LaneSpec {
             settings,
         ),
         url_budget: max_budget,
+        execution_mode: primary.execution_mode,
     }
 }
 

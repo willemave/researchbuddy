@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::domain::EvidenceType;
+use crate::domain::{EvidenceType, ExecutionMode, QueryPurpose, RefinementStatus};
 
 pub fn lane_plan_schema() -> Value {
     json!({
@@ -17,7 +17,7 @@ pub fn lane_plan_schema() -> Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["name", "goal", "seed_queries", "url_budget"],
+                    "required": ["name", "goal", "seed_queries", "url_budget", "execution_mode"],
                     "properties": {
                         "name": { "type": "string", "description": "Short lane name, e.g. 'Community Reviews'" },
                         "goal": { "type": "string", "description": "What this lane should discover" },
@@ -27,7 +27,12 @@ pub fn lane_plan_schema() -> Value {
                             "maxItems": 10,
                             "items": search_query_schema()
                         },
-                        "url_budget": { "type": ["integer", "null"], "minimum": 1 }
+                        "url_budget": { "type": ["integer", "null"], "minimum": 1 },
+                        "execution_mode": {
+                            "type": "string",
+                            "enum": ExecutionMode::ALL.map(|mode| mode.as_str()),
+                            "description": "dependent when a good second query needs facts from the first results"
+                        }
                     }
                 }
             }
@@ -39,14 +44,36 @@ pub fn lane_refinement_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
+        "required": ["status", "entities", "unresolved_claims", "queries"],
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": RefinementStatus::ALL.map(|status| status.as_str())
+            },
+            "entities": {
+                "type": "array",
+                "maxItems": 12,
+                "items": { "type": "string" },
+                "description": "Names, models, papers or people from the passages that matter for this lane"
+            },
+            "unresolved_claims": {
+                "type": "array",
+                "maxItems": 12,
+                "items": { "type": "string" },
+                "description": "Important claims that are disputed or rest on one source"
+            },
+            "queries": { "type": "array", "maxItems": 12, "items": search_query_schema() }
+        }
+    })
+}
+
+pub fn query_list_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
         "required": ["queries"],
         "properties": {
-            "queries": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 12,
-                "items": search_query_schema()
-            }
+            "queries": { "type": "array", "maxItems": 12, "items": search_query_schema() }
         }
     })
 }
@@ -153,10 +180,15 @@ fn search_query_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["query", "rationale"],
+        "required": ["query", "rationale", "purpose"],
         "properties": {
             "query": { "type": "string", "description": "Search query to send to search provider" },
-            "rationale": { "type": "string", "description": "Why this query is useful" }
+            "rationale": { "type": "string", "description": "Why this query is useful" },
+            "purpose": {
+                "type": "string",
+                "enum": QueryPurpose::ALL.map(|purpose| purpose.as_str()),
+                "description": "Kind of evidence the query looks for"
+            }
         }
     })
 }

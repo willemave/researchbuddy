@@ -195,6 +195,7 @@ pub fn parse_hn_search_json(query: &str, payload: &Value, requested: usize) -> S
                 snippet: Some(snippet),
                 markdown: None,
                 html: None,
+                author: None,
                 published_date,
             });
         }

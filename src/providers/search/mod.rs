@@ -49,6 +49,8 @@ pub struct SearchHit {
     pub rank: Option<usize>,
     pub url: String,
     pub title: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
     pub published_date: Option<String>,
     pub snippet: Option<String>,
     pub markdown: Option<String>,
@@ -302,6 +304,7 @@ impl SearchBackend {
                     rank: Some(index + 1),
                     url,
                     title: string("title"),
+                    author: string("author"),
                     published_date: string("publishedDate").or_else(|| string("published_date")),
                     snippet,
                     markdown: if failed_scrape { None } else { markdown },

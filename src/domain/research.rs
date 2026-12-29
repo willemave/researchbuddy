@@ -180,10 +180,69 @@ impl fmt::Display for SourceKind {
     }
 }
 
+/// The kind of evidence a query looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueryPurpose {
+    PrimaryMeasurement,
+    IndependentReplication,
+    Counterexample,
+    FirsthandReport,
+    SpecOrFiling,
+    #[default]
+    General,
+}
+
+impl QueryPurpose {
+    pub const ALL: [Self; 6] = [
+        Self::PrimaryMeasurement,
+        Self::IndependentReplication,
+        Self::Counterexample,
+        Self::FirsthandReport,
+        Self::SpecOrFiling,
+        Self::General,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PrimaryMeasurement => "primary_measurement",
+            Self::IndependentReplication => "independent_replication",
+            Self::Counterexample => "counterexample",
+            Self::FirsthandReport => "firsthand_report",
+            Self::SpecOrFiling => "spec_or_filing",
+            Self::General => "general",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchQuery {
     pub query: String,
     pub rationale: String,
+    #[serde(default)]
+    pub purpose: QueryPurpose,
+}
+
+/// Whether a lane's later queries need what its earlier pages say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// All seed queries run at once.
+    #[default]
+    Parallel,
+    /// Searches run in stages, and each stage reads its pages before the next one starts.
+    Dependent,
+}
+
+impl ExecutionMode {
+    pub const ALL: [Self; 2] = [Self::Parallel, Self::Dependent];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Parallel => "parallel",
+            Self::Dependent => "dependent",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +252,8 @@ pub struct LaneSpec {
     pub seed_queries: Vec<SearchQuery>,
     #[serde(default)]
     pub url_budget: Option<usize>,
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,7 +263,36 @@ pub struct LanePlan {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaneRefinement {
+    #[serde(default)]
+    pub status: RefinementStatus,
+    /// Names, models, papers or people worth searching for next.
+    #[serde(default)]
+    pub entities: Vec<String>,
+    /// Claims the lane has seen but not confirmed.
+    #[serde(default)]
+    pub unresolved_claims: Vec<String>,
     pub queries: Vec<SearchQuery>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefinementStatus {
+    #[default]
+    Continue,
+    AdequateSupport,
+    NoNewLead,
+}
+
+impl RefinementStatus {
+    pub const ALL: [Self; 3] = [Self::Continue, Self::AdequateSupport, Self::NoNewLead];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::AdequateSupport => "adequate_support",
+            Self::NoNewLead => "no_new_lead",
+        }
+    }
 }
 
 /// What kind of support a claim has.
@@ -302,6 +392,9 @@ pub struct UrlTask {
     pub provider_snippet: Option<String>,
     #[serde(default)]
     pub published_date: Option<String>,
+    /// Set when the page is a published work, or was found at more than one URL.
+    #[serde(default)]
+    pub work_id: Option<String>,
     #[serde(default)]
     pub fused_score: f64,
     #[serde(default)]

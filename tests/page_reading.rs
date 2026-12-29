@@ -280,3 +280,45 @@ async fn identical_searches_are_sent_once_and_credited_to_both_lanes() {
         assert_eq!(lanes, ["Noise", "Owners"]);
     }
 }
+
+#[tokio::test]
+async fn an_unreadable_version_of_a_paper_is_replaced_by_another_version() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = offline_settings(tmp.path(), &[]);
+    let site = MockServer::start().await;
+    let url = |route: &str| format!("{}{route}", site.uri());
+    // The full text would be the better version, but it is gone.
+    mount(&site, "/doi/full/10.1234/abc", ResponseTemplate::new(404)).await;
+    mount(&site, "/doi/10.1234/abc", html(article("Noise paper"))).await;
+    mount(&site, "/other", html(article("Other page"))).await;
+    let results = ["/doi/10.1234/abc", "/doi/full/10.1234/abc", "/other"]
+        .map(|route| json!({"url": url(route), "title": route}));
+    let exa = MockServer::start().await;
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "results": results })))
+        .mount(&exa)
+        .await;
+
+    let llm = Arc::new(PlannedLanes(json!([lane("Noise", 2)])));
+    let deps = offline_deps(&settings, llm, &exa);
+    let request = request(&settings.storage_path, 2);
+    let result = run_review(&request, &deps, None, true).await.unwrap();
+    assert_eq!((result.stats.fetched, result.stats.failed), (2, 1));
+
+    let run_dir = settings.storage_path.join("run");
+    let events = telemetry(&run_dir);
+    let full = page_read(&events, &url("/doi/full/10.1234/abc"));
+    assert_eq!(full["usable_evidence"], false);
+    let landing = page_read(&events, &url("/doi/10.1234/abc"));
+    assert_eq!(landing["selection_reason"], "alternate_version");
+    let memory: Value =
+        serde_json::from_str(&fs::read_to_string(run_dir.join("followup_memory.json")).unwrap())
+            .unwrap();
+    let cards = memory["source_cards"].as_array().unwrap();
+    let paper = cards
+        .iter()
+        .find(|c| c["work_id"] == "doi:10.1234/abc")
+        .unwrap();
+    assert_eq!(paper["url"], url("/doi/10.1234/abc"));
+    assert_eq!(paper["discoveries"].as_array().unwrap().len(), 2);
+}

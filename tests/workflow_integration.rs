@@ -76,7 +76,7 @@ impl LlmRunner for MockLlmRunner {
                 ]
             })
             .to_string()
-        } else if req.prompt.contains("Generate 2-4 new queries") {
+        } else if req.prompt.contains("new queries for this lane") {
             json!({
                 "queries": [
                     {"query": "Bosch 800 rack layout tall plates complaint", "rationale": "Gap check"}

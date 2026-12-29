@@ -197,9 +197,15 @@ pub fn format_source_card(card: &SourceCard) -> String {
         lines.push(format!("Work ID: {work}"));
     }
     if !card.discoveries.is_empty() {
+        // One search can list several versions of a work.
+        let searches: HashSet<_> = card
+            .discoveries
+            .iter()
+            .map(|d| (&d.provider, &d.query))
+            .collect();
         lines.push(format!(
             "Discoveries: {} searches in {} lanes",
-            card.discoveries.len(),
+            searches.len(),
             card.discovery_lanes().len()
         ));
     }

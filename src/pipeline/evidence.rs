@@ -119,7 +119,10 @@ fn card_for_page(ctx: &RunCtx<'_>, lane: &LaneResult, task: &UrlTask) -> Option<
         ctx.deps.settings.evidence_max_chars,
     )?;
     // Other lanes may have found this page too.
-    card.discoveries = ctx.searches.discoveries_for(&task.url);
+    card.discoveries = ctx
+        .searches
+        .discoveries_for(&task.url, task.work_id.as_deref());
+    card.work_id = task.work_id.clone();
     card.published_date = task.published_date.clone();
     Some(card)
 }
