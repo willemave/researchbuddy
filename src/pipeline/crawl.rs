@@ -222,9 +222,12 @@ async fn read_from_web(
     if let Some(page) = attempts.accept("http", fetched) {
         return Some(page);
     }
-    let contents = read_provider_contents(ctx, task).await;
-    if let Some(page) = attempts.accept(ctx.deps.search_provider.name(), contents) {
-        return Some(page);
+    let provider = &ctx.deps.search_provider;
+    if provider.returns_page_text() {
+        let contents = read_provider_contents(ctx, task).await;
+        if let Some(page) = attempts.accept(provider.name(), contents) {
+            return Some(page);
+        }
     }
     let rendered = read_with_browser(ctx, task).await;
     attempts.accept("browser", rendered)

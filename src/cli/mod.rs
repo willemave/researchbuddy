@@ -2,6 +2,7 @@
 
 pub mod chatgpt;
 pub mod doctor;
+pub mod setup;
 pub mod skills;
 pub mod tap;
 
@@ -24,6 +25,7 @@ use crate::cli::doctor::{
     format_doctor_report, format_setup_report, has_doctor_failures, pid_is_running,
     run_doctor_checks, run_setup_repairs,
 };
+use crate::cli::setup::{run_setup, SetupArgs};
 use crate::cli::skills::{install_skill, SkillInstallRequest};
 use crate::cli::tap::{detect_github_remote, export_tap_repository, TapExportRequest};
 use crate::config::Settings;
@@ -103,6 +105,9 @@ pub enum Commands {
 
     /// Watch the current run until it completes or fails.
     Watch(WatchArgs),
+
+    /// Choose a search provider, test it and save it.
+    Setup(SetupArgs),
 
     /// Run environment readiness checks and optionally repair local setup first.
     Doctor(DoctorArgs),
@@ -405,8 +410,13 @@ pub fn run() -> Result<()> {
 }
 
 fn init_tracing(level: &str) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(level.to_ascii_lowercase()));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        // chromiumoxide warns about every Chrome message newer than its own protocol copy.
+        EnvFilter::new(format!(
+            "{},chromiumoxide=error",
+            level.to_ascii_lowercase()
+        ))
+    });
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -422,6 +432,7 @@ async fn dispatch(command: Commands, settings: Settings) -> Result<i32> {
         Commands::List(args) => handle_list(args, &storage),
         Commands::Status(args) => handle_status(args, &settings, &storage),
         Commands::Watch(args) => handle_watch(args, &settings, &storage).await,
+        Commands::Setup(args) => run_setup(args, &settings).await,
         Commands::Doctor(args) => handle_doctor(args, &settings, &storage),
         Commands::Followup(args) => handle_followup(args, &settings, &storage).await,
         Commands::Skills(cmd) => match cmd.command {

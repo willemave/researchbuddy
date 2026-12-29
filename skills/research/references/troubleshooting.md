@@ -49,11 +49,19 @@ OpenClaw-first fix:
 - If approved, run `researchbuddy doctor --fix` so ResearchBuddy loads OpenClaw config without copying credentials into local `.env`.
 
 Manual fix:
-- Set `SEARCH_PROVIDER` plus exactly one matching API key in the process environment or local `.env`:
-  - `EXA_API_KEY`
-  - `TAVILY_API_KEY`
-  - `FIRECRAWL_API_KEY`
+- Run `researchbuddy setup --provider exa|tavily|firecrawl --api-key <key>`.
+- Or set `SEARCH_PROVIDER` plus the matching key (`EXA_API_KEY`, `TAVILY_API_KEY` or `FIRECRAWL_API_KEY`) in the environment.
+- Without a key, `researchbuddy setup --provider chrome` searches Google in a visible Chrome window. It is less accurate, so ask the user first.
 - Rerun `researchbuddy doctor`.
+
+## A Chrome run stops at a human check
+
+Symptom:
+- `worker.log` says that Google is asking for a human check.
+
+Fix:
+- Ask the user to clear it in the Chrome window within 3 minutes. Never try to solve it for them.
+- If the time ran out, the report says so at the top. Start the run again later, or set up an API key.
 
 Do not store provider secrets in skill files, docs, or chat logs.
 

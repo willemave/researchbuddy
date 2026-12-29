@@ -36,6 +36,7 @@ pub struct Settings {
     pub app_version: String,
 
     // Storage
+    pub data_dir: PathBuf,
     pub database_path: PathBuf,
     pub storage_path: PathBuf,
 
@@ -45,6 +46,8 @@ pub struct Settings {
     pub search_min_results_per_query: usize,
     pub search_query_budget: usize,
     pub search_query_budget_per_lane: usize,
+    /// Replaces `search_query_budget` when Chrome does the searching.
+    pub chrome_search_query_budget: usize,
     pub initial_search_queries_per_lane: usize,
     pub semantic_dedupe_enabled: bool,
     pub semantic_query_similarity_threshold: f64,
@@ -189,6 +192,7 @@ impl Settings {
         Self {
             app_name: APP_NAME.to_string(),
             app_version: APP_VERSION.to_string(),
+            data_dir,
             database_path,
             storage_path,
 
@@ -203,6 +207,7 @@ impl Settings {
             ),
             search_query_budget: get_usize(env, "SEARCH_QUERY_BUDGET", 40, 1, 200),
             search_query_budget_per_lane: get_usize(env, "SEARCH_QUERY_BUDGET_PER_LANE", 5, 1, 20),
+            chrome_search_query_budget: get_usize(env, "CHROME_SEARCH_QUERY_BUDGET", 15, 2, 40),
             initial_search_queries_per_lane: get_usize(
                 env,
                 "INITIAL_SEARCH_QUERIES_PER_LANE",
@@ -390,16 +395,9 @@ impl Settings {
     }
 
     pub fn detect_search_provider_from_keys(&self) -> Option<SearchProviderName> {
-        if !self.exa_api_key.trim().is_empty() {
-            return Some(SearchProviderName::Exa);
-        }
-        if !self.tavily_api_key.trim().is_empty() {
-            return Some(SearchProviderName::Tavily);
-        }
-        if !self.firecrawl_api_key.trim().is_empty() {
-            return Some(SearchProviderName::Firecrawl);
-        }
-        None
+        SearchProviderName::WITH_KEY
+            .into_iter()
+            .find(|provider| !self.search_provider_api_key(*provider).is_empty())
     }
 
     pub fn effective_search_provider(&self) -> Result<SearchProviderName> {
@@ -437,7 +435,24 @@ impl Settings {
             SearchProviderName::Exa => self.exa_api_key.trim(),
             SearchProviderName::Tavily => self.tavily_api_key.trim(),
             SearchProviderName::Firecrawl => self.firecrawl_api_key.trim(),
+            SearchProviderName::Chrome => "",
         }
+    }
+
+    pub fn set_search_provider_api_key(&mut self, provider: SearchProviderName, key: &str) {
+        let slot = match provider {
+            SearchProviderName::Exa => &mut self.exa_api_key,
+            SearchProviderName::Tavily => &mut self.tavily_api_key,
+            SearchProviderName::Firecrawl => &mut self.firecrawl_api_key,
+            SearchProviderName::Chrome => return,
+        };
+        *slot = key.to_string();
+    }
+
+    /// Chrome profile for browser searches. It keeps cookies between runs, so Google asks for
+    /// fewer human checks.
+    pub fn chrome_profile_dir(&self) -> PathBuf {
+        self.data_dir.join("chrome-profile")
     }
 }
 
@@ -488,6 +503,12 @@ const AGENT_SEARCH_KEYS: &[&str] = &[
     "FIRECRAWL_API_KEY",
 ];
 
+/// A provider named in another agent's config. That config cannot turn on browser searches,
+/// because opening Chrome is a choice to make in ResearchBuddy.
+fn parse_shared_provider(raw: &str) -> Option<SearchProviderName> {
+    SearchProviderName::parse(raw).filter(|p| SearchProviderName::WITH_KEY.contains(p))
+}
+
 const X_TOKEN_KEYS: &[&str] = &["X_BEARER_TOKEN", "X_APP_BEARER_TOKEN"];
 
 fn load_selected_dotenv(path: &Path, keys: &[&str], target_env: &mut HashMap<String, String>) {
@@ -503,7 +524,7 @@ fn load_selected_dotenv(path: &Path, keys: &[&str], target_env: &mut HashMap<Str
         if cleaned.is_empty() || target_env.contains_key(&key) {
             continue;
         }
-        if key == "SEARCH_PROVIDER" && SearchProviderName::parse(cleaned).is_none() {
+        if key == "SEARCH_PROVIDER" && parse_shared_provider(cleaned).is_none() {
             continue;
         }
         target_env.insert(key, cleaned.to_string());
@@ -514,7 +535,8 @@ fn load_dotenv_if_exists(path: &Path, target_env: &mut HashMap<String, String>) 
     let Ok(iter) = dotenvy::from_path_iter(path) else {
         return;
     };
-    for (key, val) in iter.flatten() {
+    // A blank line, as in `.env.example`, must not hide a value from a later file.
+    for (key, val) in iter.flatten().filter(|(_, val)| !val.trim().is_empty()) {
         target_env.entry(key).or_insert(val);
     }
 }
@@ -529,15 +551,11 @@ fn load_openclaw_config(path: &Path, target_env: &mut HashMap<String, String>) {
 
     let explicit = read_nested(&payload, &["tools", "web", "search", "provider"])
         .and_then(Value::as_str)
-        .and_then(SearchProviderName::parse);
+        .and_then(parse_shared_provider);
 
     let order: Vec<SearchProviderName> = match explicit {
         Some(p) => vec![p],
-        None => vec![
-            SearchProviderName::Exa,
-            SearchProviderName::Tavily,
-            SearchProviderName::Firecrawl,
-        ],
+        None => SearchProviderName::WITH_KEY.to_vec(),
     };
 
     let mut resolved = None;
@@ -555,9 +573,11 @@ fn load_openclaw_config(path: &Path, target_env: &mut HashMap<String, String>) {
     target_env
         .entry("SEARCH_PROVIDER".to_string())
         .or_insert_with(|| provider.as_str().to_string());
-    target_env
-        .entry(provider.env_key_name().to_string())
-        .or_insert_with(|| api_key.trim().to_string());
+    if let Some(name) = provider.env_key_name() {
+        target_env
+            .entry(name.to_string())
+            .or_insert_with(|| api_key.trim().to_string());
+    }
 
     if provider == SearchProviderName::Exa {
         let search_type = read_nested(
@@ -734,6 +754,34 @@ mod tests {
             error.contains("smal") && error.contains("medium"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn another_agents_config_cannot_turn_on_browser_searches() {
+        let home = tempfile::tempdir().unwrap();
+        let hermes = home.path().join(".hermes");
+        fs::create_dir(&hermes).unwrap();
+        fs::write(hermes.join(".env"), "SEARCH_PROVIDER=chrome\n").unwrap();
+        let openclaw = home.path().join(".openclaw");
+        fs::create_dir(&openclaw).unwrap();
+        let config = r#"{"tools":{"web":{"search":{"provider":"chrome","apiKey":"k"}}}}"#;
+        fs::write(openclaw.join("openclaw.json"), config).unwrap();
+        let mut env = HashMap::new();
+        load_agent_search_env(home.path(), &mut env);
+        assert!(!env.values().any(|value| value == "chrome"), "{env:?}");
+    }
+
+    #[test]
+    fn a_blank_line_does_not_hide_a_value_from_a_later_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        fs::write(&path, "X_BEARER_TOKEN=\nMAX_URLS=7\n").unwrap();
+        let mut env = HashMap::new();
+        load_dotenv_if_exists(&path, &mut env);
+        fs::write(&path, "X_BEARER_TOKEN=tok\n").unwrap();
+        load_selected_dotenv(&path, X_TOKEN_KEYS, &mut env);
+        assert_eq!(env["X_BEARER_TOKEN"], "tok");
+        assert_eq!(env["MAX_URLS"], "7");
     }
 
     #[test]

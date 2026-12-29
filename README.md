@@ -41,12 +41,13 @@ brew tap willemave/researchbuddy && brew install researchbuddy
 git clone https://github.com/willemave/researchbuddy && cd researchbuddy
 uv sync && uv run playwright install chromium
 
-# Validate
+# Choose a search provider and validate
+researchbuddy setup          # Exa, Tavily, Firecrawl, or Chrome without a key
 researchbuddy doctor         # validate everything is ready
 researchbuddy doctor --fix   # repair local setup gaps
 
 # Start, monitor, and follow up
-researchbuddy start "best dishwasher for quiet apartment"
+researchbuddy start "best dishwasher for quiet apartment" --domain product
 researchbuddy status
 researchbuddy watch --timeout 900
 researchbuddy followup "What were the strongest recommendations?"
@@ -119,7 +120,7 @@ ResearchBuddy uses a **hierarchical task decomposition** architecture. The pipel
 ## CLI Reference
 
 ```bash
-researchbuddy start "<prompt>" [--mode auto|product|restaurant|research] [--json]
+researchbuddy start "<prompt>" --domain services|product|dining|tech|science|business|general [--x off|small|medium|large] [--json]
 ```
 Start a research run in the background, make it current, and write all artifacts to `~/.researchbuddy/storage/<run_id>/` by default.
 
@@ -149,7 +150,7 @@ Full reference: [`docs/cli-reference.md`](docs/cli-reference.md) and [`docs/agen
 
 ## Configuration
 
-ResearchBuddy requires **one search provider API key**. If `SEARCH_PROVIDER` is unset, it auto-selects from `EXA_API_KEY`, `TAVILY_API_KEY`, then `FIRECRAWL_API_KEY`.
+ResearchBuddy needs **one search provider**: an API key, or Chrome as a less accurate fallback without a key. Run `researchbuddy setup` to choose. If `SEARCH_PROVIDER` is unset, it auto-selects from `EXA_API_KEY`, `TAVILY_API_KEY`, then `FIRECRAWL_API_KEY`.
 
 It also auto-loads search settings from local agent installs:
 - **Hermes:** `~/.hermes/.env`
@@ -161,10 +162,12 @@ Hermes/OpenClaw search config is treated as the shared credential source and is 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `RESEARCHBUDDY_HOME` | `~/.researchbuddy` | Per-user state directory for the SQLite DB and run artifacts |
-| `SEARCH_PROVIDER` | auto | `exa`, `tavily`, or `firecrawl` |
+| `SEARCH_PROVIDER` | auto | `exa`, `tavily`, `firecrawl`, or `chrome` |
 | `EXA_API_KEY` | -- | Exa search key |
 | `TAVILY_API_KEY` | -- | Tavily search key |
 | `FIRECRAWL_API_KEY` | -- | Firecrawl search key |
+| `X_BEARER_TOKEN` | -- | X API token for the paid X lane (optional) |
+| `X_LANE_SIZE` | by domain | `off`, `small`, `medium`, or `large` |
 | `REDDIT_CLIENT_ID` | -- | Reddit API (optional, improves forum sourcing) |
 | `PLANNER_MODEL` | `gpt-5.4` | LLM for lane planning |
 | `SYNTHESIZER_MODEL` | `gpt-5.4` | LLM for synthesis |

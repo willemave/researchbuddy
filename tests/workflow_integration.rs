@@ -776,3 +776,66 @@ fn unknown_search_provider_stops_a_run_but_not_list_or_doctor() {
     researchbuddy(&["list"]).success();
     researchbuddy(&["doctor"]).stdout(predicates::str::contains("unknown SEARCH_PROVIDER"));
 }
+
+fn setup_cmd(home: &std::path::Path) -> Command {
+    let mut cmd = Command::cargo_bin("researchbuddy").unwrap();
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("RESEARCHBUDDY_HOME", home);
+    cmd
+}
+
+#[test]
+fn setup_saves_an_explicit_provider_and_doctor_accepts_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    setup_cmd(tmp.path())
+        .args(["setup", "--provider", "exa", "--skip-test"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("EXA_API_KEY"));
+    assert!(!tmp.path().join(".env").exists());
+
+    setup_cmd(tmp.path())
+        .args(["setup", "--provider", "tavily", "--api-key", "tvly-1"])
+        .args(["--x-bearer-token", "x-1", "--skip-test"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("tvly-1").not());
+    let saved = fs::read_to_string(tmp.path().join(".env")).unwrap();
+    assert_eq!(
+        saved,
+        "SEARCH_PROVIDER=tavily\nTAVILY_API_KEY=tvly-1\nX_BEARER_TOKEN=x-1\n"
+    );
+    setup_cmd(tmp.path())
+        .arg("doctor")
+        .assert()
+        .stdout(predicate::str::contains(
+            "[OK] tavily provider: TAVILY_API_KEY set (explicit provider)",
+        ))
+        .stdout(predicate::str::contains("[OK] X lane: token set"));
+
+    // Chrome needs no key, and the saved key stays for later.
+    setup_cmd(tmp.path())
+        .args(["setup", "--provider", "chrome", "--skip-test"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Less accurate"));
+    let saved = fs::read_to_string(tmp.path().join(".env")).unwrap();
+    assert!(saved.starts_with("SEARCH_PROVIDER=chrome\nTAVILY_API_KEY=tvly-1\n"));
+    setup_cmd(tmp.path())
+        .arg("doctor")
+        .assert()
+        .stdout(predicate::str::contains("chrome provider:"))
+        .stdout(predicate::str::contains("missing").not());
+}
+
+#[test]
+fn setup_without_a_terminal_asks_for_flags() {
+    let tmp = tempfile::tempdir().unwrap();
+    setup_cmd(tmp.path())
+        .arg("setup")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--provider"));
+}

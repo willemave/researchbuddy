@@ -44,6 +44,7 @@ uuid = { version = "1", features = ["v4"] }
 which = "7"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 assert_cmd = "2"
 predicates = "3"
 wiremock = "0.6"

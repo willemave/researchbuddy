@@ -2,13 +2,12 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 use chrono::Utc;
 use futures_util::future::join_all;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -39,7 +38,7 @@ use crate::providers::media::{
     x::XClient,
     youtube::transcribe_youtube_videos_with_timeout,
 };
-use crate::providers::search::SearchProvider;
+use crate::providers::search::{SearchLimiter, SearchProvider};
 use crate::storage::{build_run_paths, Storage};
 use crate::text::{clip_chars, resolve_research_profile, ResearchProfile};
 
@@ -68,59 +67,6 @@ pub struct ReviewDeps {
     pub reporter: Arc<dyn RunReporter>,
 }
 
-pub const MAX_CONCURRENT_SEARCH_REQUESTS: usize = 6;
-/// Pacing target below Exa Starter's 10 QPS limit so OS timer jitter cannot breach 10/s.
-pub const DEFAULT_MAX_SEARCH_QPS: f64 = 9.0;
-
-/// Enforces both max concurrent in-flight search calls and a strict QPS ceiling across lanes.
-pub struct SearchLimiter {
-    semaphore: Arc<Semaphore>,
-    min_interval: Duration,
-    next_slot: Mutex<Option<Instant>>,
-}
-
-impl SearchLimiter {
-    pub fn new(max_concurrent: usize, max_qps: f64) -> Self {
-        let min_interval = if max_qps > 0.0 && max_qps.is_finite() {
-            Duration::from_secs_f64(1.0 / max_qps)
-        } else {
-            Duration::ZERO
-        };
-        Self {
-            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
-            min_interval,
-            next_slot: Mutex::new(None),
-        }
-    }
-
-    pub async fn acquire(&self) -> Option<OwnedSemaphorePermit> {
-        let permit = self.semaphore.clone().acquire_owned().await.ok()?;
-        if !self.min_interval.is_zero() {
-            let sleep_until = {
-                let mut next = self.next_slot.lock().expect("search_limiter lock poisoned");
-                let now = Instant::now();
-                let slot = match *next {
-                    Some(t) if t > now => t,
-                    _ => now,
-                };
-                *next = Some(slot + self.min_interval);
-                slot
-            };
-            let now = Instant::now();
-            if sleep_until > now {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(sleep_until)).await;
-            }
-        }
-        Some(permit)
-    }
-}
-
-impl Default for SearchLimiter {
-    fn default() -> Self {
-        Self::new(MAX_CONCURRENT_SEARCH_REQUESTS, DEFAULT_MAX_SEARCH_QPS)
-    }
-}
-
 impl ReviewDeps {
     pub fn from_settings(
         settings: Settings,
@@ -133,6 +79,7 @@ impl ReviewDeps {
             http_client.clone(),
             &settings,
         )?);
+        let search_limiter = search_provider.limiter();
         let storage = Storage::new(settings.database_path.clone());
         let browser: Arc<dyn BrowserFetcher> = Arc::new(LazyChromiumFetcher::new(allow_headful));
         let x_client = (!settings.x_bearer_token.is_empty())
@@ -142,7 +89,7 @@ impl ReviewDeps {
             storage,
             llm,
             search_provider,
-            search_limiter: Arc::new(SearchLimiter::default()),
+            search_limiter: Arc::new(search_limiter),
             http_client,
             browser,
             x_client,
@@ -203,6 +150,7 @@ pub async fn run_review(
     .await;
 
     deps.browser.close().await;
+    deps.search_provider.close().await;
 
     match outcome {
         Ok(synthesis_markdown) => {
@@ -295,7 +243,8 @@ async fn execute_review_pipeline(
     );
     let search_budgets = allocate_search_query_budgets(
         &lanes,
-        deps.settings.search_query_budget,
+        deps.search_provider
+            .lane_query_budget(&deps.settings, usize::from(pod_limit > 0)),
         deps.settings.search_query_budget_per_lane,
     );
 
@@ -384,7 +333,8 @@ async fn execute_review_pipeline(
     };
     evidence.number_sources();
     let mut summaries = synthesize_lanes(synthesis, evidence.packets(&ctx, 0)).await?;
-    if deps.settings.synthesis_gap_closure_enabled {
+    // Gap searches are on top of the budget, which Chrome's limit does not allow.
+    if deps.settings.synthesis_gap_closure_enabled && !deps.search_provider.is_browser() {
         let first_new = evidence.lanes.len();
         if let Some(lane) = close_gaps(&ctx, synthesis, &summaries).await {
             evidence.add_lane(&ctx, &lane);
@@ -395,7 +345,10 @@ async fn execute_review_pipeline(
     if summaries.is_empty() {
         bail!("no source fits the synthesis token limits; withholding unsupported synthesis");
     }
-    let synthesis_markdown = synthesize_report(synthesis, summaries).await?;
+    let report = synthesize_report(synthesis, summaries).await?;
+    let mut parts = deps.search_provider.report_notes();
+    parts.push(report);
+    let synthesis_markdown = parts.join("\n\n");
 
     info!("Synthesis complete");
 

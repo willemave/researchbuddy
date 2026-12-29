@@ -1,12 +1,13 @@
 //! Environment readiness checks (`doctor`) and repair (`doctor --fix`).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::config::{SearchProviderSetting, Settings};
-use crate::domain::{RunStatus, SearchProviderName};
+use crate::config::{EnvChoice, SearchProviderSetting, Settings};
+use crate::domain::{RunStatus, XLaneSize};
 use crate::llm::{detect_local_agent_harness, local_agent_env};
+use crate::providers::media::x::XPlan;
 use crate::storage::Storage;
 
 #[derive(Debug, Clone)]
@@ -19,6 +20,7 @@ pub struct DoctorCheck {
 pub fn run_doctor_checks(settings: &Settings) -> Vec<DoctorCheck> {
     let mut checks = Vec::new();
     checks.push(check_search_provider(settings));
+    checks.push(check_x_lane(settings));
     checks.push(check_agent_hosts());
     checks.extend(check_local_agent(settings));
     checks.push(check_binary("ffmpeg", "ffmpeg", false));
@@ -47,33 +49,7 @@ pub fn has_doctor_failures(checks: &[DoctorCheck]) -> bool {
 pub fn run_setup_repairs(settings: &Settings, storage: &Storage) -> (Vec<DoctorCheck>, usize) {
     let mut actions = Vec::new();
 
-    let provider = settings.effective_search_provider();
-    let missing_key = provider
-        .as_ref()
-        .is_ok_and(|p| settings.search_provider_api_key(*p).is_empty());
-    if let Err(err) = &provider {
-        actions.push(DoctorCheck {
-            name: "search config".into(),
-            ok: false,
-            detail: err.to_string(),
-        });
-    } else if missing_key {
-        actions.push(DoctorCheck {
-            name: "search config".into(),
-            ok: false,
-            detail: "no configured provider key available (set ~/.researchbuddy/.env, process env, ~/.hermes/.env, ~/.openclaw/.env, or ~/.openclaw/openclaw.json)".into(),
-        });
-    } else if let Ok(provider) = provider {
-        actions.push(DoctorCheck {
-            name: "search config".into(),
-            ok: true,
-            detail: format!(
-                "{} available from environment or shared agent config; no credentials copied",
-                provider.env_key_name()
-            ),
-        });
-    }
-
+    actions.push(check_search_config(settings));
     actions.push(check_storage_path(&settings.storage_path));
 
     match storage.init_db() {
@@ -155,8 +131,27 @@ pub fn pid_is_running(pid: u32) -> bool {
     }
 }
 
+/// Whether a search setup exists, and where it comes from. `--fix` never copies credentials.
+fn check_search_config(settings: &Settings) -> DoctorCheck {
+    let name = "search config".to_string();
+    let (ok, detail) = match settings.effective_search_provider() {
+        Err(err) => (false, err.to_string()),
+        Ok(provider) => match provider.env_key_name() {
+            None => (true, "Chrome browser searches, no key needed".to_string()),
+            Some(_) if settings.search_provider_api_key(provider).is_empty() => (
+                false,
+                "no provider key found; run `researchbuddy setup`, or set one in ~/.researchbuddy/.env, the environment, ~/.hermes/.env, ~/.openclaw/.env or ~/.openclaw/openclaw.json".to_string(),
+            ),
+            Some(key) => (
+                true,
+                format!("{key} available from environment or shared agent config; no credentials copied"),
+            ),
+        },
+    };
+    DoctorCheck { name, ok, detail }
+}
+
 fn check_search_provider(settings: &Settings) -> DoctorCheck {
-    let detected = settings.detect_search_provider_from_keys();
     let provider = match settings.effective_search_provider() {
         Ok(provider) => provider,
         Err(err) => {
@@ -167,44 +162,87 @@ fn check_search_provider(settings: &Settings) -> DoctorCheck {
             }
         }
     };
-    let key_name = provider.env_key_name();
-    let value = settings.search_provider_api_key(provider);
-
-    if !value.is_empty() {
-        let detail = if settings.search_provider == SearchProviderSetting::Explicit(provider) {
-            format!("{key_name} set (explicit provider)")
-        } else if detected == Some(provider) {
-            format!("{key_name} set (auto-selected provider)")
+    let name = format!("{provider} provider");
+    let Some(key_name) = provider.env_key_name() else {
+        return check_chrome_search(name, &settings.chrome_profile_dir());
+    };
+    let is_explicit = settings.search_provider == SearchProviderSetting::Explicit(provider);
+    if settings.search_provider_api_key(provider).is_empty() {
+        // Without any setting, name every way to set one up.
+        let detail = if is_explicit {
+            let signup = provider.signup_url().unwrap_or_default();
+            format!("{key_name} missing (get one at {signup}, then run `researchbuddy setup`)")
         } else {
-            format!("{key_name} set")
+            "no search provider configured: run `researchbuddy setup` to add a key (EXA_API_KEY, TAVILY_API_KEY or FIRECRAWL_API_KEY) or to use Chrome without one".to_string()
         };
         return DoctorCheck {
-            name: format!("{} provider", provider.as_str()),
-            ok: true,
+            name,
+            ok: false,
             detail,
         };
     }
-
-    if detected.is_none() {
-        return DoctorCheck {
-            name: "search provider".into(),
-            ok: false,
-            detail: "no provider API key configured (set EXA_API_KEY, TAVILY_API_KEY, or FIRECRAWL_API_KEY; Exa signup: https://dashboard.exa.ai/api-keys; Firecrawl signup: https://www.firecrawl.dev/app/api-keys)".into(),
-        };
-    }
-
-    let signup = match provider {
-        SearchProviderName::Exa => Some("https://dashboard.exa.ai/api-keys"),
-        SearchProviderName::Firecrawl => Some("https://www.firecrawl.dev/app/api-keys"),
-        SearchProviderName::Tavily => None,
-    };
-    let detail = match signup {
-        Some(url) => format!("{key_name} missing (get one at {url})"),
-        None => format!("{key_name} missing"),
+    let source = if is_explicit {
+        "explicit provider"
+    } else {
+        "auto-selected provider"
     };
     DoctorCheck {
-        name: format!("{} provider", provider.as_str()),
-        ok: false,
+        name,
+        ok: true,
+        detail: format!("{key_name} set ({source})"),
+    }
+}
+
+fn check_chrome_search(name: String, profile_dir: &Path) -> DoctorCheck {
+    let (ok, detail) = match (find_chrome(), fs::create_dir_all(profile_dir)) {
+        (None, _) => (
+            false,
+            "Chrome not found; install it or choose another provider with `researchbuddy setup`"
+                .to_string(),
+        ),
+        (_, Err(err)) => (false, format!("{} ({err})", profile_dir.display())),
+        (Some(chrome), Ok(())) => (
+            true,
+            format!(
+                "browser searches with {}, profile {} (less accurate than an API)",
+                chrome.display(),
+                profile_dir.display()
+            ),
+        ),
+    };
+    DoctorCheck { name, ok, detail }
+}
+
+fn check_x_lane(settings: &Settings) -> DoctorCheck {
+    let has_token = !settings.x_bearer_token.is_empty();
+    let (ok, detail) = match (&settings.x_lane_size, has_token) {
+        (EnvChoice::Unknown(_), _) => {
+            let error = settings.effective_x_lane(None, XLaneSize::Off).err();
+            (false, error.map(|err| err.to_string()).unwrap_or_default())
+        }
+        (EnvChoice::Explicit(XLaneSize::Off), _) => (true, "off (X_LANE_SIZE=off)".to_string()),
+        (_, false) => (
+            true,
+            "skipped: no X_BEARER_TOKEN (optional, add one with `researchbuddy setup`)".to_string(),
+        ),
+        (EnvChoice::Explicit(size), true) => (
+            true,
+            format!(
+                "token set, {} for every domain (X_LANE_SIZE)",
+                size.as_str()
+            ),
+        ),
+        (EnvChoice::Unset, true) => (
+            true,
+            format!(
+                "token set, small for tech and business (at most ${:.2} a run)",
+                XPlan::SMALL.max_usd()
+            ),
+        ),
+    };
+    DoctorCheck {
+        name: "X lane".into(),
+        ok,
         detail,
     }
 }
@@ -328,37 +366,22 @@ fn check_binary(name: &str, binary: &str, optional: bool) -> DoctorCheck {
     }
 }
 
+/// The browser that chromiumoxide will launch.
+fn find_chrome() -> Option<PathBuf> {
+    chromiumoxide::detection::default_executable(Default::default()).ok()
+}
+
 fn check_chromium_browser() -> DoctorCheck {
-    let candidates = [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-    ];
-    for path in candidates {
-        if Path::new(path).exists() {
-            return DoctorCheck {
-                name: "browser fallback".into(),
-                ok: true,
-                detail: format!("detected {path} (used lazily only when static fetch fails)"),
-            };
-        }
-    }
-    for bin in ["google-chrome", "chromium", "chromium-browser"] {
-        if let Ok(p) = which::which(bin) {
-            return DoctorCheck {
-                name: "browser fallback".into(),
-                ok: true,
-                detail: format!(
-                    "detected {} (used lazily only when static fetch fails)",
-                    p.display()
-                ),
-            };
-        }
-    }
     DoctorCheck {
         name: "browser fallback".into(),
         ok: true,
-        detail: "no local Chrome/Chromium found (optional; static HTTP + search provider contents still work)".into(),
+        detail: match find_chrome() {
+            Some(path) => format!(
+                "detected {} (used lazily only when static fetch fails)",
+                path.display()
+            ),
+            None => "no local Chrome/Chromium found (optional; static HTTP + search provider contents still work)".into(),
+        },
     }
 }
 

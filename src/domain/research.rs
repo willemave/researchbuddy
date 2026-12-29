@@ -38,22 +38,27 @@ impl fmt::Display for ResearchMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum SearchProviderName {
     Exa,
     Tavily,
     Firecrawl,
+    /// Google in a visible Chrome window. Used only when the user chose it.
+    Chrome,
 }
 
 impl SearchProviderName {
-    pub const ALL: [Self; 3] = [Self::Exa, Self::Tavily, Self::Firecrawl];
+    pub const ALL: [Self; 4] = [Self::Exa, Self::Tavily, Self::Firecrawl, Self::Chrome];
+    /// Providers that need a key, in the order they are picked when several keys are set.
+    pub const WITH_KEY: [Self; 3] = [Self::Exa, Self::Tavily, Self::Firecrawl];
 
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Exa => "exa",
             Self::Tavily => "tavily",
             Self::Firecrawl => "firecrawl",
+            Self::Chrome => "chrome",
         }
     }
 
@@ -64,11 +69,21 @@ impl SearchProviderName {
             .find(|p| p.as_str().eq_ignore_ascii_case(name))
     }
 
-    pub fn env_key_name(&self) -> &'static str {
+    pub fn env_key_name(&self) -> Option<&'static str> {
         match self {
-            Self::Exa => "EXA_API_KEY",
-            Self::Tavily => "TAVILY_API_KEY",
-            Self::Firecrawl => "FIRECRAWL_API_KEY",
+            Self::Exa => Some("EXA_API_KEY"),
+            Self::Tavily => Some("TAVILY_API_KEY"),
+            Self::Firecrawl => Some("FIRECRAWL_API_KEY"),
+            Self::Chrome => None,
+        }
+    }
+
+    pub fn signup_url(&self) -> Option<&'static str> {
+        match self {
+            Self::Exa => Some("https://dashboard.exa.ai/api-keys"),
+            Self::Tavily => Some("https://app.tavily.com"),
+            Self::Firecrawl => Some("https://www.firecrawl.dev/app/api-keys"),
+            Self::Chrome => None,
         }
     }
 }

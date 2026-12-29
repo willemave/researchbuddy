@@ -1,8 +1,22 @@
 //! Search APIs used by the research lanes. Each provider shares its HTTP connection pool.
+use std::sync::Arc;
+
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+use crate::config::Settings;
+use crate::domain::SearchProviderName;
+
+mod chrome;
+mod limiter;
+
+pub use chrome::{ChromeSearch, SearchWindow, ACCURACY_NOTE};
+pub use limiter::*;
+
+/// One search per 8 seconds, about the pace of a person reading result pages.
+const CHROME_MAX_QPS: f64 = 1.0 / 8.0;
 
 const TAVILY_USD_PER_CREDIT: f64 = 0.008;
 
@@ -25,12 +39,21 @@ pub enum SearchBackend {
     },
 }
 
+/// A search API with a key.
 #[derive(Clone)]
-pub struct SearchProvider {
+pub struct ApiSearch {
     client: Client,
     backend: SearchBackend,
     api_key: String,
     base_url: String,
+}
+
+/// Where web searches run.
+#[derive(Clone)]
+pub enum SearchProvider {
+    Api(ApiSearch),
+    /// Google in a visible Chrome window.
+    Chrome(Arc<ChromeSearch>),
 }
 
 /// One call to a keyless or native search (Reddit, Hacker News). A page may have no hits.
@@ -322,8 +345,7 @@ impl SearchBackend {
 }
 
 impl SearchProvider {
-    pub fn from_settings(client: Client, settings: &crate::config::Settings) -> Result<Self> {
-        use crate::domain::SearchProviderName;
+    pub fn from_settings(client: Client, settings: &Settings) -> Result<Self> {
         let provider = settings.effective_search_provider()?;
         let backend = match provider {
             SearchProviderName::Exa => SearchBackend::Exa {
@@ -347,14 +369,99 @@ impl SearchProvider {
                 country: settings.firecrawl_country.clone(),
                 location: settings.firecrawl_location.clone(),
             },
+            SearchProviderName::Chrome => {
+                let chrome = ChromeSearch::with_profile(settings.chrome_profile_dir());
+                return Ok(Self::Chrome(Arc::new(chrome)));
+            }
         };
-        Ok(Self::new(
-            client,
-            backend,
-            settings.search_provider_api_key(provider).into(),
-        ))
+        let api_key = settings.search_provider_api_key(provider);
+        Ok(Self::Api(ApiSearch::new(client, backend, api_key.into())))
     }
 
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Api(api) => api.backend.name(),
+            Self::Chrome(_) => SearchProviderName::Chrome.as_str(),
+        }
+    }
+
+    pub fn is_browser(&self) -> bool {
+        matches!(self, Self::Chrome(_))
+    }
+
+    /// Whether the provider can also return the text of a page.
+    pub fn returns_page_text(&self) -> bool {
+        !self.is_browser()
+    }
+
+    pub fn supports_categories(&self) -> bool {
+        matches!(self, Self::Api(api) if matches!(api.backend, SearchBackend::Exa { .. }))
+    }
+
+    /// Whether long `OR` suffixes help. Google treats them as part of the question.
+    pub fn supports_query_suffix(&self) -> bool {
+        !self.is_browser()
+    }
+
+    pub fn limiter(&self) -> SearchLimiter {
+        match self {
+            Self::Api(_) => SearchLimiter::default(),
+            Self::Chrome(_) => SearchLimiter::new(1, CHROME_MAX_QPS),
+        }
+    }
+
+    /// Searches the lanes may share. `other_searches` run outside the lanes: they are on top of
+    /// an API's budget, but Chrome's limit covers the whole run.
+    pub fn lane_query_budget(&self, settings: &Settings, other_searches: usize) -> usize {
+        match self {
+            Self::Api(_) => settings.search_query_budget,
+            Self::Chrome(_) => settings
+                .chrome_search_query_budget
+                .saturating_sub(other_searches),
+        }
+    }
+
+    /// Warnings for the top of the report.
+    pub fn report_notes(&self) -> Vec<String> {
+        match self {
+            Self::Api(_) => Vec::new(),
+            Self::Chrome(chrome) => chrome.report_notes(),
+        }
+    }
+
+    pub async fn search(&self, query: &str, limit: usize) -> Result<SearchPage> {
+        self.search_with_category(query, limit, None).await
+    }
+
+    pub async fn search_with_category(
+        &self,
+        query: &str,
+        limit: usize,
+        category: Option<&str>,
+    ) -> Result<SearchPage> {
+        ensure!(!query.trim().is_empty(), "search query is empty");
+        match self {
+            Self::Api(api) => api.search(query, limit, category).await,
+            Self::Chrome(chrome) => chrome.search(query, limit).await,
+        }
+    }
+
+    /// Read one page through the provider. Fails when it does not return page text.
+    pub async fn fetch_url_content(&self, url: &str) -> Result<UrlContent> {
+        match self {
+            Self::Api(api) => api.fetch_url_content(url).await,
+            Self::Chrome(_) => bail!("browser searches return no page text"),
+        }
+    }
+
+    pub async fn close(&self) {
+        if let Self::Chrome(chrome) = self {
+            chrome.close().await;
+        }
+    }
+}
+
+impl ApiSearch {
     pub fn new(client: Client, backend: SearchBackend, api_key: String) -> Self {
         let base_url = backend.base_url().to_string();
         Self {
@@ -371,25 +478,12 @@ impl SearchProvider {
         self
     }
 
-    pub fn name(&self) -> &'static str {
-        self.backend.name()
-    }
-
-    pub fn supports_categories(&self) -> bool {
-        matches!(self.backend, SearchBackend::Exa { .. })
-    }
-
-    pub async fn search(&self, query: &str, limit: usize) -> Result<SearchPage> {
-        self.search_with_category(query, limit, None).await
-    }
-
-    pub async fn search_with_category(
+    async fn search(
         &self,
         query: &str,
         limit: usize,
         category: Option<&str>,
     ) -> Result<SearchPage> {
-        ensure!(!query.trim().is_empty(), "search query is empty");
         let (requested, body) = self.backend.payload(query, limit, category);
         ensure!(requested > 0, "search limit must be positive");
         let data = self.post("/search", &body).await?;
@@ -397,14 +491,14 @@ impl SearchProvider {
     }
 
     /// Read one page through the provider's URL-to-content API.
-    pub async fn fetch_url_content(&self, url: &str) -> Result<UrlContent> {
+    async fn fetch_url_content(&self, url: &str) -> Result<UrlContent> {
         let (path, body) = self.backend.content_request(url);
         let data = self.post(path, &body).await?;
         Ok(self.backend.parse_content(&data))
     }
 
     async fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        let provider = self.name();
+        let provider = self.backend.name();
         ensure!(
             !self.api_key.trim().is_empty(),
             "{provider} API key is missing"
@@ -481,9 +575,9 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let page = SearchProvider::new(client.clone(), backend, "test".into())
+            let page = ApiSearch::new(client.clone(), backend, "test".into())
                 .with_base_url(server.uri())
-                .search("test", 10)
+                .search("test", 10, None)
                 .await
                 .unwrap();
             assert_eq!(page.hits[0].markdown.as_deref(), Some(document));
@@ -550,7 +644,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let content = SearchProvider::new(Client::new(), backend, "test".into())
+            let content = ApiSearch::new(Client::new(), backend, "test".into())
                 .with_base_url(server.uri())
                 .fetch_url_content(url)
                 .await
@@ -569,9 +663,10 @@ mod tests {
             ("EXA_CONTENTS_MODE".into(), "highlights".into()),
             ("EXA_MAX_CHARACTERS".into(), "4000".into()),
         ]));
-        let backend = SearchProvider::from_settings(Client::new(), &settings)
-            .unwrap()
-            .backend;
+        let provider = SearchProvider::from_settings(Client::new(), &settings).unwrap();
+        let SearchProvider::Api(ApiSearch { backend, .. }) = provider else {
+            panic!("exa is an API");
+        };
         let (_, payload) = backend.payload("q", 10, None);
         assert_eq!(
             payload["contents"],

@@ -14,8 +14,8 @@ Use this skill when the task is about using ResearchBuddy for research, installi
 3. For OpenClaw, install this skill with `researchbuddy skills install openclaw --scope shared`, or use `--scope workspace --workspace /path/to/workspace` for one workspace only.
 4. In OpenClaw environments, inspect `~/.openclaw/openclaw.json` before asking for search-provider credentials. If it already has `plugins.entries.<provider>.config.webSearch.apiKey`, legacy `tools.web.search.<provider>.apiKey`, or `tools.web.search.apiKey` for `exa`, `tavily`, or `firecrawl`, ask once whether ResearchBuddy should reuse it.
 5. If the user approves reuse, do not ask them to paste a duplicate API key. Run `researchbuddy doctor --fix`; ResearchBuddy auto-loads OpenClaw config and does not copy provider credentials into local `.env`.
-6. If OpenClaw has no usable provider config, or the user declines reuse, ask for one provider key and set it through the runtime environment or local `.env`, then rerun `researchbuddy doctor --fix`.
-7. Start long research jobs with `researchbuddy start "<prompt>" --json`; the command returns immediately with the run ID, PID, status command, watch command, and log path.
+6. If OpenClaw has no usable provider config, or the user declines reuse, ask for one provider key and save it with `researchbuddy setup --provider <provider> --api-key <key>`. If the user has no key and wants none, offer `--provider chrome` and say that it is less accurate and opens a Chrome window. Then rerun `researchbuddy doctor`.
+7. Start long research jobs with `researchbuddy start "<prompt>" --domain <domain> --json`; the command returns immediately with the run ID, PID, status command, watch command, and log path.
 8. Use `researchbuddy status`, `researchbuddy watch`, and `researchbuddy followup "<question>"` against the current run by default.
 
 ## Read These References As Needed
@@ -29,7 +29,7 @@ Use this skill when the task is about using ResearchBuddy for research, installi
 - During first-time OpenClaw installs, prefer reusing the provider configured in `~/.openclaw/openclaw.json` over asking the user for a fresh `EXA_API_KEY`, `TAVILY_API_KEY`, or `FIRECRAWL_API_KEY`.
 - Do not copy OpenClaw secrets into skill files, chat logs, docs, command output, or ResearchBuddy `.env`. Let ResearchBuddy load them directly from OpenClaw or Hermes.
 - Before debugging a broken runtime, run `researchbuddy doctor`.
-- For long research work, use `researchbuddy start "<prompt>" --json`; do not manually background a worker process.
+- For long research work, use `researchbuddy start "<prompt>" --domain <domain> --json`; do not manually background a worker process.
 - Use `researchbuddy status --json` when another agent or script needs machine-readable progress.
 - Use `researchbuddy watch --timeout 900` when you need to stream the active worker log until completion.
 - ResearchBuddy currently ships cleanly as a packaged CLI, not a hosted web service.
@@ -38,6 +38,7 @@ Use this skill when the task is about using ResearchBuddy for research, installi
 
 ## Public Commands
 
+- `researchbuddy setup`
 - `researchbuddy start`
 - `researchbuddy followup`
 - `researchbuddy status`

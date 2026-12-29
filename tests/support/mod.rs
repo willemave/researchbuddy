@@ -12,7 +12,7 @@ use researchbuddy::config::Settings;
 use researchbuddy::llm::LlmRunner;
 use researchbuddy::pipeline::{NoopReporter, ReviewDeps, SearchLimiter};
 use researchbuddy::providers::browser::{build_http_client, BrowserFetcher, FetchedHtml};
-use researchbuddy::providers::search::{SearchBackend, SearchProvider};
+use researchbuddy::providers::search::{ApiSearch, SearchBackend, SearchProvider};
 use researchbuddy::storage::Storage;
 
 struct NoopBrowser;
@@ -55,7 +55,7 @@ pub fn offline_settings(home: &Path, overrides: &[(&str, &str)]) -> Settings {
 /// Dependencies whose Exa calls all go to `exa`, with no browser.
 pub fn offline_deps(settings: &Settings, llm: Arc<dyn LlmRunner>, exa: &MockServer) -> ReviewDeps {
     let http_client = build_http_client().unwrap();
-    let search_provider = SearchProvider::new(
+    let search_provider = ApiSearch::new(
         http_client.clone(),
         SearchBackend::Exa {
             search_type: "auto".into(),
@@ -69,7 +69,7 @@ pub fn offline_deps(settings: &Settings, llm: Arc<dyn LlmRunner>, exa: &MockServ
         settings: settings.clone(),
         storage: Storage::new(settings.database_path.clone()),
         llm,
-        search_provider: Arc::new(search_provider),
+        search_provider: Arc::new(SearchProvider::Api(search_provider)),
         search_limiter: Arc::new(SearchLimiter::default()),
         http_client,
         browser: Arc::new(NoopBrowser),

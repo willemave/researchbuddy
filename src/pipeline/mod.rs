@@ -16,6 +16,7 @@ pub mod synthesis;
 pub mod telemetry;
 pub(crate) mod x_lane;
 
+pub use crate::providers::search::SearchLimiter;
 pub use citations::*;
 pub use followup::*;
 pub use planning::*;

@@ -6,7 +6,17 @@ Primary entry points:
 
 Use the Homebrew command unless the user explicitly asks to work inside a source checkout.
 
-## `researchbuddy start [PROMPT]`
+## `researchbuddy setup`
+- Chooses, tests and saves the search provider in `~/.researchbuddy/.env`.
+- Always pass `--provider`. Without it the command asks questions and needs a terminal.
+
+Options:
+- `--provider exa|tavily|firecrawl|chrome`: search provider. `chrome` needs no key but is less accurate, opens a visible window and may need the user to clear a human check. Ask the user before choosing it.
+- `--api-key TEXT`: key for the provider. Without it, an already configured key is used.
+- `--x-bearer-token TEXT`: token for the X lane.
+- `--skip-test`: save without the test search.
+
+## `researchbuddy start [PROMPT] --domain DOMAIN`
 - Starts a new research run in the background.
 - Makes the new run current.
 - Refuses to start if another run has a live worker process.
@@ -14,7 +24,8 @@ Use the Homebrew command unless the user explicitly asks to work inside a source
 
 Options:
 - `--prompt-file PATH`: read the prompt from a UTF-8 file instead of the positional prompt.
-- `--mode auto|product|restaurant|research`: force research mode.
+- `--domain services|product|dining|tech|science|business|general`: required research domain.
+- `--x off|small|medium|large`: size of the paid X lane, at most $0.15, $0.40 or $1.00. Default: `small` for `tech` and `business`, else `off`.
 - `--max-urls INTEGER`: cap total URLs.
 - `--max-agents INTEGER`: cap parallel agents.
 - `--headful` / `--no-headful`: allow or disable headful browser fallback.
@@ -27,7 +38,7 @@ Options:
 Agent pattern:
 
 ```bash
-researchbuddy start "<research prompt>" --json
+researchbuddy start "<research prompt>" --domain <domain> --json
 researchbuddy status --json
 researchbuddy watch --timeout 900
 ```

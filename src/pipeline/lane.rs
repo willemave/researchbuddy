@@ -176,6 +176,10 @@ impl LaneRun<'_> {
             self.job.refinement_rounds,
         );
         for (round, stage) in stages.into_iter().enumerate() {
+            let slots = stage.pages_by_end.saturating_sub(self.read.len());
+            if slots == 0 {
+                return StopReason::UrlBudgetFull;
+            }
             let queries = if round == SEED_ROUND {
                 let seeds = &self.job.lane.seed_queries;
                 seeds.iter().take(stage.queries).cloned().collect()
@@ -189,10 +193,6 @@ impl LaneRun<'_> {
                     Err(stop_reason) => return stop_reason,
                 }
             };
-            let slots = stage.pages_by_end.saturating_sub(self.read.len());
-            if slots == 0 {
-                return StopReason::UrlBudgetFull;
-            }
             let batch = self.search(&queries, slots, round).await.selected;
             self.read_pages(batch).await;
         }
@@ -370,6 +370,9 @@ impl LaneRun<'_> {
         let ctx = self.ctx;
         let settings = &ctx.deps.settings;
         let is_seed_round = round == SEED_ROUND;
+        let shape_seeds = is_seed_round
+            && settings.query_shaping_enabled
+            && ctx.deps.search_provider.supports_query_suffix();
 
         // Keep the first seed query as written for primary-source precision, and add the
         // profile suffix to the others for breadth. Refinement queries target one gap each.
@@ -377,7 +380,7 @@ impl LaneRun<'_> {
             .iter()
             .enumerate()
             .map(|(idx, q)| {
-                if is_seed_round && idx > 0 && settings.query_shaping_enabled {
+                if shape_seeds && idx > 0 {
                     let suffix = if ctx.profile.query_suffix.is_empty() {
                         settings.query_shaping_suffix.as_str()
                     } else {

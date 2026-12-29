@@ -1,12 +1,14 @@
 //! HTTP static fetch and lazy `chromiumoxide` browser fallback behind a clean trait.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use chromiumoxide::{Browser, BrowserConfig};
+use chromiumoxide::{Browser, BrowserConfig, Page};
 use futures_util::StreamExt;
+use tempfile::TempDir;
 use tokio::sync::Mutex;
 
 use crate::providers::challenge::html_challenge;
@@ -65,9 +67,74 @@ pub trait BrowserFetcher: Send + Sync {
     async fn close(&self);
 }
 
-struct BrowserHandle {
-    browser: Arc<Browser>,
+#[derive(Clone, Copy)]
+pub(crate) enum WindowMode<'a> {
+    Hidden,
+    Visible,
+    /// Visible, with cookies and settings kept in this folder.
+    Profile(&'a Path),
+}
+
+pub(crate) struct BrowserHandle {
+    browser: Browser,
     handler: tokio::task::JoinHandle<()>,
+    /// Deleted when the browser is dropped.
+    _temporary_profile: Option<TempDir>,
+}
+
+impl BrowserHandle {
+    pub(crate) fn is_alive(&self) -> bool {
+        !self.handler.is_finished()
+    }
+
+    pub(crate) async fn new_page(&self, url: &str) -> Result<Page> {
+        Ok(self.browser.new_page(url).await?)
+    }
+
+    /// Ask Chrome to quit, so it saves its profile. It is killed if it does not answer.
+    pub(crate) async fn close(mut self) {
+        let quit = async {
+            let _ = self.browser.close().await;
+            let _ = self.browser.wait().await;
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(5), quit).await;
+        self.handler.abort();
+    }
+}
+
+pub(crate) async fn launch_browser(mode: WindowMode<'_>) -> Result<BrowserHandle> {
+    // Two browsers cannot share a profile, and a hidden and a visible one may be open together.
+    let temporary_profile = match mode {
+        WindowMode::Hidden | WindowMode::Visible => Some(TempDir::new()?),
+        WindowMode::Profile(_) => None,
+    };
+    let mut builder = BrowserConfig::builder();
+    match (mode, &temporary_profile) {
+        (WindowMode::Profile(dir), _) => builder = builder.user_data_dir(dir),
+        (_, Some(dir)) => builder = builder.user_data_dir(dir.path()),
+        (_, None) => {}
+    }
+    if !matches!(mode, WindowMode::Hidden) {
+        builder = builder.with_head();
+    }
+    let config = builder
+        .build()
+        .map_err(|e| anyhow!("failed to build browser config: {e}"))?;
+    let (browser, mut handler) = Browser::launch(config)
+        .await
+        .context("failed to launch Chromium via chromiumoxide")?;
+    let handler = tokio::spawn(async move {
+        while let Some(evt) = handler.next().await {
+            if evt.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(BrowserHandle {
+        browser,
+        handler,
+        _temporary_profile: temporary_profile,
+    })
 }
 
 /// Lazily launches headless (and optionally headful) Chromium via `chromiumoxide`
@@ -76,8 +143,8 @@ struct BrowserHandle {
 /// The mutex is only held during launch/health checks, allowing concurrent page fetches
 /// across lanes, guaranteed tab cleanup, and automatic relaunch if Chromium exits.
 pub struct LazyChromiumFetcher {
-    headless: Mutex<Option<BrowserHandle>>,
-    headful: Mutex<Option<BrowserHandle>>,
+    headless: Mutex<Option<Arc<BrowserHandle>>>,
+    headful: Mutex<Option<Arc<BrowserHandle>>>,
     allow_headful: bool,
 }
 
@@ -90,31 +157,7 @@ impl LazyChromiumFetcher {
         }
     }
 
-    async fn launch(headful: bool) -> Result<BrowserHandle> {
-        let mut builder = BrowserConfig::builder();
-        if headful {
-            builder = builder.with_head();
-        }
-        let config = builder
-            .build()
-            .map_err(|e| anyhow!("failed to build browser config: {e}"))?;
-        let (browser, mut handler) = Browser::launch(config)
-            .await
-            .context("failed to launch Chromium via chromiumoxide")?;
-        let handle = tokio::spawn(async move {
-            while let Some(evt) = handler.next().await {
-                if evt.is_err() {
-                    break;
-                }
-            }
-        });
-        Ok(BrowserHandle {
-            browser: Arc::new(browser),
-            handler: handle,
-        })
-    }
-
-    async fn get_or_launch(&self, headful: bool) -> Result<Arc<Browser>> {
+    async fn get_or_launch(&self, headful: bool) -> Result<Arc<BrowserHandle>> {
         let slot = if headful {
             &self.headful
         } else {
@@ -122,16 +165,20 @@ impl LazyChromiumFetcher {
         };
         let mut guard = slot.lock().await;
         if let Some(existing) = guard.as_ref() {
-            if !existing.handler.is_finished() {
-                return Ok(existing.browser.clone());
+            if existing.is_alive() {
+                return Ok(existing.clone());
             }
             // Handler exited (browser crashed); drop and relaunch.
             *guard = None;
         }
-        let launched = Self::launch(headful).await?;
-        let browser = launched.browser.clone();
-        *guard = Some(launched);
-        Ok(browser)
+        let mode = if headful {
+            WindowMode::Visible
+        } else {
+            WindowMode::Hidden
+        };
+        let launched = Arc::new(launch_browser(mode).await?);
+        *guard = Some(launched.clone());
+        Ok(launched)
     }
 }
 
@@ -192,11 +239,8 @@ impl BrowserFetcher for LazyChromiumFetcher {
     async fn close(&self) {
         for slot in [&self.headless, &self.headful] {
             let mut guard = slot.lock().await;
-            if let Some(handle) = guard.take() {
-                handle.handler.abort();
-                if let Ok(mut browser) = Arc::try_unwrap(handle.browser) {
-                    let _ = browser.close().await;
-                }
+            if let Some(browser) = guard.take().and_then(Arc::into_inner) {
+                browser.close().await;
             }
         }
     }

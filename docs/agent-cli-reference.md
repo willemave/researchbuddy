@@ -4,8 +4,17 @@ Entrypoints:
 - `researchbuddy`
 - `scripts/researchbuddy`
 
+## setup
+Usage: `researchbuddy setup --provider exa|tavily|firecrawl|chrome [--api-key KEY] [--x-bearer-token TOKEN] [--skip-test]`
+Purpose: Choose, test and save the search provider.
+Behavior:
+- Always pass `--provider`. Without it the command asks questions and needs a terminal.
+- Reuses a key that is already configured when `--api-key` is absent.
+- Saves nothing when the test search fails.
+- `chrome` needs no key but is less accurate, opens a visible window and may need the user to clear a human check. Ask the user before choosing it.
+
 ## start
-Usage: `researchbuddy start "<prompt>" [--mode auto|product|restaurant|research] [--json]`
+Usage: `researchbuddy start "<prompt>" --domain services|product|dining|tech|science|business|general [--x off|small|medium|large] [--json]`
 Purpose: Start a new research prompt in the background and make it current.
 Behavior:
 - Refuses to start when another ResearchBuddy run is already active.
@@ -13,8 +22,9 @@ Behavior:
 - Writes artifacts under `~/.researchbuddy/storage/<run_id>/` by default.
 - Use `--json` for machine-readable startup output.
 - Use `--prompt-file` for file-backed prompts.
+- `--x` sets the size of the paid X lane: at most $0.15, $0.40 or $1.00. Default: `small` for `tech` and `business`, else `off`.
 Example:
-- `researchbuddy start "best dishwasher for quiet apartment"`
+- `researchbuddy start "best dishwasher for quiet apartment" --domain product`
 
 ## followup
 Usage: `researchbuddy followup "<question>" [--run-id RUN_ID] [--result-file answer.txt]`
