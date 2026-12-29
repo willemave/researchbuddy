@@ -95,6 +95,7 @@ async fn report(overrides: &[(&str, &str)]) -> (String, Vec<String>) {
         navigation_timeout_ms: 5000,
         output_dir: settings.storage_path.clone(),
         research_mode: Some(ResearchMode::General),
+        x_lane: None,
         planner_model: None,
         sub_agent_model: None,
         run_dir_name: None,

@@ -73,6 +73,7 @@ pub fn offline_deps(settings: &Settings, llm: Arc<dyn LlmRunner>, exa: &MockServ
         search_limiter: Arc::new(SearchLimiter::default()),
         http_client,
         browser: Arc::new(NoopBrowser),
+        x_client: None,
         reporter: Arc::new(NoopReporter),
     }
 }

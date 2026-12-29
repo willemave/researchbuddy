@@ -4,8 +4,9 @@ use serde_json::{json, Value};
 
 use crate::domain::{EvidenceType, ExecutionMode, QueryPurpose, RefinementStatus};
 
-pub fn lane_plan_schema() -> Value {
-    json!({
+/// `x_queries` is how many X searches to plan. With 0 the plan has no such field.
+pub fn lane_plan_schema(x_queries: usize) -> Value {
+    let mut schema = json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["lanes"],
@@ -37,7 +38,24 @@ pub fn lane_plan_schema() -> Value {
                 }
             }
         }
-    })
+    });
+    if x_queries > 0 {
+        schema["required"] = json!(["lanes", "x_queries"]);
+        schema["properties"]["x_queries"] = json!({
+            "type": "array",
+            "maxItems": x_queries,
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query", "archive"],
+                "properties": {
+                    "query": { "type": "string", "description": "2-4 plain words that must all appear in a post" },
+                    "archive": { "type": "boolean", "description": "Search all years instead of the last seven days" }
+                }
+            }
+        });
+    }
+    schema
 }
 
 pub fn lane_refinement_schema() -> Value {

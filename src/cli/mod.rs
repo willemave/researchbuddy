@@ -30,6 +30,7 @@ use crate::config::Settings;
 use crate::constants::{expand_tilde, APP_VERSION};
 use crate::domain::{
     PodcastEpisode, ResearchMode, ReviewRunRequest, RunRecord, RunRuntimeRecord, RunStatus,
+    XLaneSize,
 };
 use crate::llm::{LlmRunner, LocalHarnessRunner};
 use crate::pipeline::{
@@ -141,6 +142,11 @@ pub struct StartArgs {
     /// Research domain for source routing and synthesis framing (required).
     #[arg(long = "domain", value_enum, required = true)]
     pub domain: CliDomain,
+
+    /// Search X for posts by people with direct experience. Needs X_BEARER_TOKEN.
+    /// Default: small for tech and business, off for other domains.
+    #[arg(long = "x", value_enum)]
+    pub x: Option<XLaneSize>,
 
     /// Maximum total URLs to process.
     #[arg(long = "max-urls")]
@@ -434,8 +440,9 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
         args.prompt_file.as_deref(),
         "prompt",
     )?;
-    // Report a bad SEARCH_PROVIDER here, not later in a background worker log.
+    // Report bad settings here, not later in a background worker log.
     settings.effective_search_provider()?;
+    settings.effective_x_lane(args.x, XLaneSize::Off)?;
     storage.init_db()?;
 
     let mut request = build_run_request(&prompt, &args, settings);
@@ -994,6 +1001,7 @@ fn build_run_request(prompt: &str, args: &StartArgs, settings: &Settings) -> Rev
             .clone()
             .unwrap_or_else(|| settings.storage_path.clone()),
         research_mode: Some(mode),
+        x_lane: args.x,
         planner_model: args.planner_model.clone(),
         sub_agent_model: args.sub_agent_model.clone(),
         run_dir_name: None,

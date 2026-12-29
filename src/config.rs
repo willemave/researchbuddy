@@ -8,16 +8,27 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::constants::{default_data_dir, expand_tilde, APP_NAME, APP_VERSION};
-use crate::domain::SearchProviderName;
+use crate::domain::{SearchProviderName, XLaneSize};
 
-/// What `SEARCH_PROVIDER` says. A typo is kept so commands that search can report it,
-/// while `status`, `list` and `doctor` still work.
+/// What an environment variable with a fixed set of values says. A typo is kept so commands
+/// that need the value can report it, while `status`, `list` and `doctor` still work.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SearchProviderSetting {
+pub enum EnvChoice<T> {
     Unset,
-    Explicit(SearchProviderName),
+    Explicit(T),
     Unknown(String),
 }
+
+impl<T> EnvChoice<T> {
+    fn read(env: &HashMap<String, String>, key: &str, parse: fn(&str) -> Option<T>) -> Self {
+        match get_str(env, key) {
+            None => Self::Unset,
+            Some(raw) => parse(&raw).map_or(Self::Unknown(raw), Self::Explicit),
+        }
+    }
+}
+
+pub type SearchProviderSetting = EnvChoice<SearchProviderName>;
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -86,6 +97,10 @@ pub struct Settings {
     pub crawl_concurrency_per_lane: usize,
     pub seed_query_budget_ratio: f64,
     pub refinement_rounds: usize,
+
+    // X
+    pub x_lane_size: EnvChoice<XLaneSize>,
+    pub x_bearer_token: String,
 
     // Reddit & Hacker News
     pub reddit_search_enabled: bool,
@@ -160,13 +175,8 @@ impl Settings {
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(|| data_dir.join("storage"));
 
-        let search_provider = match get_str(env, "SEARCH_PROVIDER") {
-            None => SearchProviderSetting::Unset,
-            Some(raw) => match SearchProviderName::parse(&raw) {
-                Some(name) => SearchProviderSetting::Explicit(name),
-                None => SearchProviderSetting::Unknown(raw),
-            },
-        };
+        let search_provider =
+            SearchProviderSetting::read(env, "SEARCH_PROVIDER", SearchProviderName::parse);
 
         let exa_api_key = get_str(env, "EXA_API_KEY").unwrap_or_default();
         let tavily_api_key = get_str(env, "TAVILY_API_KEY").unwrap_or_default();
@@ -279,6 +289,12 @@ impl Settings {
             crawl_concurrency_per_lane: get_usize(env, "CRAWL_CONCURRENCY_PER_LANE", 6, 1, 20),
             seed_query_budget_ratio: get_f64(env, "SEED_QUERY_BUDGET_RATIO", 0.4, 0.1, 0.9),
             refinement_rounds: get_usize(env, "REFINEMENT_ROUNDS", 3, 1, 6),
+
+            x_lane_size: EnvChoice::read(env, "X_LANE_SIZE", XLaneSize::parse),
+            x_bearer_token: X_TOKEN_KEYS
+                .iter()
+                .find_map(|key| get_str(env, key))
+                .unwrap_or_default(),
 
             reddit_search_enabled: get_bool(env, "REDDIT_SEARCH_ENABLED", true),
             hn_search_enabled: get_bool(env, "HN_SEARCH_ENABLED", true),
@@ -399,6 +415,23 @@ impl Settings {
         }
     }
 
+    /// Size of the X lane: the request's choice, then `X_LANE_SIZE`, then the domain's default.
+    pub fn effective_x_lane(
+        &self,
+        requested: Option<XLaneSize>,
+        domain_default: XLaneSize,
+    ) -> Result<XLaneSize> {
+        match (requested, &self.x_lane_size) {
+            (Some(size), _) => Ok(size),
+            (None, EnvChoice::Explicit(size)) => Ok(*size),
+            (None, EnvChoice::Unset) => Ok(domain_default),
+            (None, EnvChoice::Unknown(raw)) => bail!(
+                "unknown X_LANE_SIZE {raw:?}; expected one of: {}",
+                XLaneSize::ALL.map(|size| size.as_str()).join(", ")
+            ),
+        }
+    }
+
     pub fn search_provider_api_key(&self, provider: SearchProviderName) -> &str {
         match provider {
             SearchProviderName::Exa => self.exa_api_key.trim(),
@@ -429,14 +462,18 @@ pub fn build_layered_env(home_dir: Option<&Path>) -> HashMap<String, String> {
             &mut env,
         );
         load_agent_search_env(home, &mut env);
+        // x-cli keeps its token here. Nothing else is read from this file.
+        load_selected_dotenv(&home.join(".env"), X_TOKEN_KEYS, &mut env);
     }
 
     env
 }
 
 pub fn load_agent_search_env(home_dir: &Path, target_env: &mut HashMap<String, String>) {
-    load_agent_dotenv(&home_dir.join(".hermes").join(".env"), target_env);
-    load_agent_dotenv(&home_dir.join(".openclaw").join(".env"), target_env);
+    for agent in [".hermes", ".openclaw"] {
+        let path = home_dir.join(agent).join(".env");
+        load_selected_dotenv(&path, AGENT_SEARCH_KEYS, target_env);
+    }
     load_openclaw_config(
         &home_dir.join(".openclaw").join("openclaw.json"),
         target_env,
@@ -451,13 +488,15 @@ const AGENT_SEARCH_KEYS: &[&str] = &[
     "FIRECRAWL_API_KEY",
 ];
 
-fn load_agent_dotenv(path: &Path, target_env: &mut HashMap<String, String>) {
+const X_TOKEN_KEYS: &[&str] = &["X_BEARER_TOKEN", "X_APP_BEARER_TOKEN"];
+
+fn load_selected_dotenv(path: &Path, keys: &[&str], target_env: &mut HashMap<String, String>) {
     let Ok(iter) = dotenvy::from_path_iter(path) else {
         return;
     };
     for item in iter.flatten() {
         let (key, val) = item;
-        if !AGENT_SEARCH_KEYS.contains(&key.as_str()) {
+        if !keys.contains(&key.as_str()) {
             continue;
         }
         let cleaned = val.trim();
@@ -674,4 +713,37 @@ fn get_list(env: &HashMap<String, String>, key: &str) -> Option<Vec<String>> {
             .map(ToOwned::to_owned)
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x_lane_size_follows_flag_then_env_then_domain() {
+        let size = |env: &str, flag| {
+            let env = HashMap::from([("X_LANE_SIZE".to_string(), env.to_string())]);
+            Settings::from_env_map(&env).effective_x_lane(flag, XLaneSize::Small)
+        };
+        assert_eq!(size("", None).unwrap(), XLaneSize::Small);
+        assert_eq!(size(" Large ", None).unwrap(), XLaneSize::Large);
+        assert_eq!(size("large", Some(XLaneSize::Off)).unwrap(), XLaneSize::Off);
+        // A typo must not turn into the default, which costs money.
+        let error = size("smal", None).unwrap_err().to_string();
+        assert!(
+            error.contains("smal") && error.contains("medium"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn only_the_x_token_is_read_from_the_shared_env_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        fs::write(&path, "X_APP_BEARER_TOKEN=tok\nEXA_API_KEY=other\n").unwrap();
+        let mut env = HashMap::new();
+        load_selected_dotenv(&path, X_TOKEN_KEYS, &mut env);
+        assert_eq!(env.len(), 1);
+        assert_eq!(Settings::from_env_map(&env).x_bearer_token, "tok");
+    }
 }

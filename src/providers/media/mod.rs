@@ -5,6 +5,7 @@ pub mod hackernews;
 pub mod pdf;
 pub mod podcast;
 pub mod reddit;
+pub mod x;
 pub mod youtube;
 
 use std::path::Path;

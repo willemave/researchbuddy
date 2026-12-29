@@ -66,6 +66,7 @@ fn request(output_dir: &Path, max_urls: usize) -> ReviewRunRequest {
         navigation_timeout_ms: 5000,
         output_dir: output_dir.to_path_buf(),
         research_mode: Some(ResearchMode::General),
+        x_lane: None,
         planner_model: None,
         sub_agent_model: None,
         run_dir_name: Some("run".into()),

@@ -1,0 +1,543 @@
+//! X (Twitter) search through the paid v2 API. Every request is checked against a hard cap on
+//! posts and users first, because X bills for each one it returns.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use anyhow::anyhow;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use tracing::info;
+use url::Url;
+
+use crate::domain::{XLaneSize, XQuery};
+use crate::providers::search::{SearchAttempt, SearchPage, SearchUsage};
+use crate::text::clip_chars;
+
+const API: &str = "https://api.x.com/2";
+pub const USD_PER_POST: f64 = 0.005;
+pub const USD_PER_USER: f64 = 0.010;
+const POST_FIELDS: &str = "created_at,author_id,conversation_id,public_metrics,note_tweet";
+const MAX_POSTS_PER_AUTHOR: usize = 2;
+const MIN_REPLIES_FOR_THREAD: u64 = 3;
+/// X accepts 512 characters, and the filters need some of them.
+const MAX_QUERY_CHARS: usize = 300;
+const RECENT_SEARCH_DAYS: i64 = 7;
+
+/// What one run may request. X serves at least 10 posts per search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XPlan {
+    pub queries: usize,
+    pub posts_per_query: usize,
+    pub authors: usize,
+    pub threads: usize,
+    pub replies_per_thread: usize,
+}
+
+impl XPlan {
+    /// `None` when the lane is off.
+    pub fn for_size(size: XLaneSize) -> Option<Self> {
+        let (queries, posts_per_query, authors, threads, replies_per_thread) = match size {
+            XLaneSize::Off => return None,
+            XLaneSize::Small => (2, 10, 5, 0, 0),
+            XLaneSize::Medium => (4, 15, 10, 0, 0),
+            XLaneSize::Large => (6, 20, 20, 2, 20),
+        };
+        Some(Self {
+            queries,
+            posts_per_query,
+            authors,
+            threads,
+            replies_per_thread,
+        })
+    }
+
+    fn max_posts(&self) -> usize {
+        self.queries * self.posts_per_query + self.threads * self.replies_per_thread
+    }
+
+    pub fn max_usd(&self) -> f64 {
+        self.max_posts() as f64 * USD_PER_POST + self.authors as f64 * USD_PER_USER
+    }
+}
+
+/// What is left of the cap. Amounts are taken before a request and never returned, because a
+/// request whose answer was lost may still be billed.
+struct Allowance {
+    posts: usize,
+    users: usize,
+}
+
+impl Allowance {
+    fn take_posts(&mut self, wanted: usize) -> bool {
+        let allowed = wanted <= self.posts;
+        self.posts -= if allowed { wanted } else { 0 };
+        allowed
+    }
+
+    fn take_users(&mut self, wanted: usize) -> bool {
+        let allowed = wanted <= self.users;
+        self.users -= if allowed { wanted } else { 0 };
+        allowed
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Post {
+    id: String,
+    author_id: String,
+    conversation_id: String,
+    text: String,
+    created_at: Option<String>,
+    likes: u64,
+    reposts: u64,
+    replies: u64,
+    query: String,
+    /// Position in X's relevance order.
+    rank: usize,
+}
+
+impl Post {
+    fn parse(item: &Value, query: &str, rank: usize) -> Option<Self> {
+        let string = |value: &Value| value.as_str().map(str::to_owned);
+        let count = |field: &str| item["public_metrics"][field].as_u64().unwrap_or(0);
+        Some(Self {
+            id: string(&item["id"])?,
+            author_id: string(&item["author_id"])?,
+            conversation_id: string(&item["conversation_id"]).unwrap_or_default(),
+            // Long posts carry their full text separately.
+            text: string(&item["note_tweet"]["text"]).or_else(|| string(&item["text"]))?,
+            created_at: string(&item["created_at"]),
+            likes: count("like_count"),
+            reposts: count("retweet_count") + count("quote_count"),
+            replies: count("reply_count"),
+            query: query.to_string(),
+            rank,
+        })
+    }
+
+    /// Engagement on a log scale, so one viral post does not bury the relevant ones.
+    fn score(&self) -> f64 {
+        let engagement = self.likes + 2 * self.reposts + 2 * self.replies;
+        ((1 + engagement) as f64).ln() - 0.2 * self.rank as f64
+    }
+}
+
+struct Author {
+    username: String,
+    name: String,
+    bio: String,
+    followers: u64,
+    /// X verifies the account as a government or business organisation.
+    official: bool,
+}
+
+/// One kept post, ready to store as a source page.
+#[derive(Debug, Clone)]
+pub struct XSource {
+    pub url: String,
+    pub title: String,
+    pub markdown: String,
+    pub published_date: Option<String>,
+    pub query: String,
+}
+
+pub struct XResults {
+    pub attempts: Vec<SearchAttempt>,
+    pub author_lookup: Option<SearchUsage>,
+    pub sources: Vec<XSource>,
+}
+
+struct XError {
+    status: Option<u16>,
+    message: String,
+}
+
+impl XError {
+    /// X refused the request for a reason that holds for every later request too:
+    /// a bad token, no credit, no access or the rate limit.
+    fn is_final(&self) -> bool {
+        matches!(self.status, Some(401 | 402 | 403 | 429))
+    }
+
+    /// X refused before it returned anything, so nothing was billed.
+    fn is_refusal(&self) -> bool {
+        matches!(self.status, Some(403 | 404))
+    }
+}
+
+pub struct XClient {
+    http: reqwest::Client,
+    token: String,
+    base_url: String,
+}
+
+impl XClient {
+    pub fn new(http: reqwest::Client, token: String) -> Self {
+        Self {
+            http,
+            token,
+            base_url: API.to_string(),
+        }
+    }
+
+    pub fn with_base_url(mut self, base_url: String) -> Self {
+        self.base_url = base_url;
+        self
+    }
+
+    async fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value, XError> {
+        let lost = |err: reqwest::Error| XError {
+            status: None,
+            message: err.to_string(),
+        };
+        let url =
+            Url::parse_with_params(&format!("{}{path}", self.base_url), params).map_err(|err| {
+                XError {
+                    status: None,
+                    message: err.to_string(),
+                }
+            })?;
+        let response = self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(lost)?;
+        let status = response.status();
+        let body = response.text().await.map_err(lost)?;
+        if !status.is_success() {
+            return Err(XError {
+                status: Some(status.as_u16()),
+                message: format!("HTTP {}: {}", status.as_u16(), clip_chars(&body, 200)),
+            });
+        }
+        serde_json::from_str(&body).map_err(|err| XError {
+            status: None,
+            message: format!("unreadable response: {err}"),
+        })
+    }
+
+    async fn search(&self, query: &str, max: usize, archive: bool) -> Result<Vec<Post>, XError> {
+        let max_results = max.to_string();
+        // No `expansions=author_id`: X bills every author it returns. Authors of the posts that
+        // are kept are looked up once at the end.
+        let params = [
+            ("query", query),
+            ("max_results", max_results.as_str()),
+            ("sort_order", "relevancy"),
+            ("tweet.fields", POST_FIELDS),
+        ];
+        let path = if archive { "all" } else { "recent" };
+        let body = self.get(&format!("/tweets/search/{path}"), &params).await?;
+        let items = body["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        Ok(items
+            .iter()
+            .enumerate()
+            .filter_map(|(rank, item)| Post::parse(item, query, rank))
+            .collect())
+    }
+
+    async fn authors(&self, ids: &[&str]) -> Result<HashMap<String, Author>, XError> {
+        let params = [
+            ("ids", &*ids.join(",")),
+            (
+                "user.fields",
+                "username,name,description,public_metrics,verified_type",
+            ),
+        ];
+        let body = self.get("/users", &params).await?;
+        let items = body["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                let string = |field: &str| item[field].as_str().unwrap_or_default().to_string();
+                let author = Author {
+                    username: item["username"].as_str()?.to_string(),
+                    name: string("name"),
+                    bio: string("description"),
+                    followers: item["public_metrics"]["followers_count"]
+                        .as_u64()
+                        .unwrap_or(0),
+                    official: matches!(
+                        item["verified_type"].as_str(),
+                        Some("government" | "business")
+                    ),
+                };
+                Some((item["id"].as_str()?.to_string(), author))
+            })
+            .collect())
+    }
+
+    /// Search, keep the best posts, read the busiest threads, then look up the kept authors.
+    pub async fn collect(&self, plan: XPlan, queries: &[XQuery]) -> XResults {
+        let mut lane = Lane {
+            client: self,
+            left: Allowance {
+                posts: plan.max_posts(),
+                users: plan.authors,
+            },
+            archive_refused: false,
+            stopped: false,
+            attempts: Vec::new(),
+        };
+        let mut posts = Vec::new();
+        for planned in queries.iter().take(plan.queries) {
+            if let Some(terms) = plain_terms(&planned.query) {
+                let query = format!("({terms}) -is:retweet lang:en");
+                let found = lane.search(&query, plan.posts_per_query, planned.archive);
+                posts.extend(found.await);
+            }
+        }
+        let kept = select_posts(posts, plan.authors);
+
+        let mut threads: HashMap<String, Vec<Post>> = HashMap::new();
+        let mut busiest: Vec<&Post> = kept
+            .iter()
+            .filter(|p| p.replies >= MIN_REPLIES_FOR_THREAD && !p.conversation_id.is_empty())
+            .collect();
+        busiest.sort_by_key(|p| std::cmp::Reverse(p.replies));
+        for post in busiest.into_iter().take(plan.threads) {
+            let query = format!(
+                "conversation_id:{} -is:retweet lang:en",
+                post.conversation_id
+            );
+            let mut replies = lane
+                .search(&query, plan.replies_per_thread, is_older_than_recent(post))
+                .await;
+            replies.retain(|reply| reply.id != post.id && !is_promotional(&reply.text));
+            threads.insert(post.id.clone(), replies);
+        }
+
+        let mut ids: Vec<&str> = kept.iter().map(|p| p.author_id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut authors = HashMap::new();
+        let mut author_lookup = None;
+        if !ids.is_empty() && !lane.stopped && lane.left.take_users(ids.len()) {
+            match self.authors(&ids).await {
+                Ok(found) => {
+                    author_lookup = Some(billed(ids.len(), found.len(), USD_PER_USER));
+                    authors = found;
+                }
+                Err(err) => info!("X author lookup failed: {}", err.message),
+            }
+        }
+        XResults {
+            attempts: lane.attempts,
+            author_lookup,
+            sources: kept
+                .iter()
+                .map(|post| to_source(post, authors.get(&post.author_id), threads.get(&post.id)))
+                .collect(),
+        }
+    }
+}
+
+struct Lane<'a> {
+    client: &'a XClient,
+    left: Allowance,
+    archive_refused: bool,
+    stopped: bool,
+    attempts: Vec<SearchAttempt>,
+}
+
+impl Lane<'_> {
+    async fn search(&mut self, query: &str, max: usize, archive: bool) -> Vec<Post> {
+        if self.stopped || !self.left.take_posts(max) {
+            return Vec::new();
+        }
+        let started = Instant::now();
+        let mut result = Err(XError {
+            status: None,
+            message: String::new(),
+        });
+        let archive = archive && !self.archive_refused;
+        if archive {
+            result = self.client.search(query, max, true).await;
+            // Not every X plan includes the archive.
+            self.archive_refused = result.as_ref().is_err_and(XError::is_refusal);
+        }
+        if !archive || self.archive_refused {
+            result = self.client.search(query, max, false).await;
+        }
+        let latency_ms = started.elapsed().as_millis() as u64;
+        self.stopped = result.as_ref().is_err_and(XError::is_final);
+        let (posts, result) = match result {
+            Ok(posts) => {
+                let page = SearchPage {
+                    provider: "x".into(),
+                    query: query.to_string(),
+                    hits: Vec::new(),
+                    usage: billed(max, posts.len(), USD_PER_POST),
+                };
+                (posts, Ok(page))
+            }
+            Err(err) => (Vec::new(), Err(anyhow!("{}", err.message))),
+        };
+        self.attempts.push(SearchAttempt {
+            provider: "x",
+            query: query.to_string(),
+            result,
+            latency_ms,
+        });
+        posts
+    }
+}
+
+fn billed(requested: usize, returned: usize, usd_each: f64) -> SearchUsage {
+    SearchUsage {
+        requested_results: requested,
+        returned_results: returned,
+        estimated_usd: Some(returned as f64 * usd_each),
+        ..Default::default()
+    }
+}
+
+/// The planner's words without operators, which could widen the search or break the filters.
+fn plain_terms(raw: &str) -> Option<String> {
+    let mut terms: Vec<&str> = Vec::new();
+    let mut chars = 0;
+    for word in raw.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '"')) {
+        let word = word.trim_start_matches('-');
+        chars += word.chars().count() + 1;
+        if chars > MAX_QUERY_CHARS {
+            break;
+        }
+        if !word.is_empty() && !word.contains(':') && !matches!(word, "OR" | "AND") {
+            terms.push(word);
+        }
+    }
+    (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+fn is_older_than_recent(post: &Post) -> bool {
+    post.created_at
+        .as_deref()
+        .and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+        .is_some_and(|date| (Utc::now() - date.to_utc()).num_days() >= RECENT_SEARCH_DAYS)
+}
+
+/// The best posts of at most `max_authors` people, without spam and copies.
+fn select_posts(mut posts: Vec<Post>, max_authors: usize) -> Vec<Post> {
+    posts.sort_by(|a, b| b.score().total_cmp(&a.score()));
+    let mut per_author: HashMap<String, usize> = HashMap::new();
+    let mut seen = HashSet::new();
+    let mut kept = Vec::new();
+    for post in posts {
+        if is_promotional(&post.text) || !seen.insert(copy_key(&post.text)) {
+            continue;
+        }
+        let authors = per_author.len();
+        let count = per_author.entry(post.author_id.clone()).or_insert(0);
+        let is_new = *count == 0;
+        if (is_new && authors >= max_authors) || *count >= MAX_POSTS_PER_AUTHOR {
+            if is_new {
+                per_author.remove(&post.author_id);
+            }
+            continue;
+        }
+        *count += 1;
+        kept.push(post);
+    }
+    kept
+}
+
+fn words_without_links(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+        .filter(|w| !w.starts_with("http") && !w.starts_with('@'))
+}
+
+/// Copied posts often differ only in the link, the mention or the ending.
+fn copy_key(text: &str) -> String {
+    const KEY_WORDS: usize = 12;
+    let words: Vec<String> = words_without_links(text)
+        .take(KEY_WORDS)
+        .map(str::to_lowercase)
+        .collect();
+    words.join(" ")
+}
+
+/// Adverts, giveaways and posts with almost no text.
+fn is_promotional(text: &str) -> bool {
+    const MIN_WORDS: usize = 5;
+    const MAX_TAGS: usize = 3;
+    const MARKERS: &[&str] = &[
+        "giveaway",
+        "airdrop",
+        "promo code",
+        "discount code",
+        "use code",
+        "link in bio",
+        "affiliate",
+        "sign up now",
+        "limited time offer",
+        "dm me",
+    ];
+    let lowered = text.to_lowercase();
+    let tags = text
+        .split_whitespace()
+        .filter(|w| w.len() > 1 && (w.starts_with('#') || w.starts_with('$')))
+        .filter(|w| !w[1..].starts_with(|c: char| c.is_ascii_digit()))
+        .count();
+    tags > MAX_TAGS
+        || words_without_links(text).count() < MIN_WORDS
+        || MARKERS.iter().any(|marker| lowered.contains(marker))
+}
+
+fn to_source(post: &Post, author: Option<&Author>, replies: Option<&Vec<Post>>) -> XSource {
+    // `i` works for any post when the lookup failed.
+    let username = author.map_or("i", |a| a.username.as_str());
+    let url = format!("https://x.com/{username}/status/{}", post.id);
+    let title = match author {
+        Some(author) => format!("{} (@{}) on X", author.name, author.username),
+        None => "Post on X".to_string(),
+    };
+    let mut lines = vec![
+        format!("# {title}"),
+        format!(
+            "Posted {} | {} likes | {} reposts | {} replies",
+            post.created_at.as_deref().unwrap_or("(no date)"),
+            post.likes,
+            post.reposts,
+            post.replies
+        ),
+    ];
+    let mut evidence = "opinion or firsthand report";
+    if let Some(author) = author {
+        if author.official {
+            evidence = "statement by the organisation about itself";
+        }
+        let kind = if author.official {
+            "official organisation account"
+        } else {
+            "individual or unverified account"
+        };
+        let bio = author.bio.split_whitespace().collect::<Vec<_>>().join(" ");
+        lines.push(format!(
+            "Author: {kind}, {} followers. {bio}",
+            author.followers
+        ));
+    }
+    lines.extend([
+        format!("Kind of evidence: {evidence}"),
+        String::new(),
+        post.text.clone(),
+    ]);
+    if let Some(replies) = replies.filter(|r| !r.is_empty()) {
+        lines.extend([String::new(), "## Replies".to_string()]);
+        lines.extend(replies.iter().map(|reply| {
+            let text = reply.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("- {text} ({} likes)", reply.likes)
+        }));
+    }
+    XSource {
+        url,
+        title,
+        markdown: lines.join("\n"),
+        published_date: post.created_at.clone(),
+        query: post.query.clone(),
+    }
+}

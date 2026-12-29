@@ -19,6 +19,7 @@ pub enum SearchSource {
     Web,
     Reddit,
     HackerNews,
+    X,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

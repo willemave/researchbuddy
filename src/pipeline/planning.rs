@@ -15,6 +15,7 @@ pub async fn plan_lanes(
     prompt: &str,
     profile: &ResearchProfile,
     settings: &Settings,
+    x_queries: usize,
     llm: &dyn LlmRunner,
     usage_tracker: Option<&UsageTracker>,
     model_override: Option<&str>,
@@ -23,9 +24,9 @@ pub async fn plan_lanes(
         .unwrap_or(&settings.planner_model)
         .to_string();
     let req = LlmRequest::structured(
-        build_lane_planner_prompt(prompt, profile),
+        build_lane_planner_prompt(prompt, profile, x_queries),
         Some(model.clone()),
-        lane_plan_schema(),
+        lane_plan_schema(x_queries),
     );
     let (plan, response): (LanePlan, _) = run_structured(llm, req, "LanePlan").await?;
     if let Some(tracker) = usage_tracker {
@@ -75,7 +76,10 @@ pub fn postprocess_lane_plan(plan: LanePlan, settings: &Settings) -> LanePlan {
     }
 
     merged.truncate(12);
-    LanePlan { lanes: merged }
+    LanePlan {
+        lanes: merged,
+        x_queries: plan.x_queries,
+    }
 }
 
 fn merge_lane_cluster(cluster: Vec<LaneSpec>, settings: &Settings) -> LaneSpec {

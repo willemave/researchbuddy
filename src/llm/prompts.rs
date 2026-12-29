@@ -7,6 +7,8 @@ pub const LANE_PLANNER_SYSTEM_PROMPT: &str = "You are a research planner. Break 
 
 pub const LANE_REFINER_SYSTEM_PROMPT: &str = "You are refining search queries for a specific research lane. Read the passages found so far, then propose new, high-signal queries that would change or confirm the lane's answer. Go after open claims, counterevidence and source types the lane lacks. Avoid ecommerce storefronts, avoid brittle site: filters, and never repeat or reword a query that already ran.";
 
+const X_POST_RULE: &str = "Cards of type x hold opinions or firsthand reports. Attribute them to their author, and never rest a fact on them alone. The one exception is an official organisation account, and only for facts about that organisation, not for claims about how good its products are.";
+
 pub const LANE_SYNTHESIZER_SYSTEM_PROMPT: &str = "You synthesize one research lane into a dense evidence summary. Use only the provided source cards. Preserve caveats and conflicts, and tie every claim to the Source IDs that support it.";
 
 pub const FINAL_SYNTHESIZER_SYSTEM_PROMPT: &str = "You synthesize grounded research into a clear report. Use only the provided research summary material and evidence appendix. Be specific, pragmatic, and clear about uncertainty. Cite sources only as [S#], using the given Source IDs.";
@@ -15,7 +17,22 @@ pub const FOLLOWUP_ANSWER_SYSTEM_PROMPT: &str = "You answer follow-up questions 
 
 pub const TRANSCRIPT_SUMMARY_SYSTEM_PROMPT: &str = "You summarize transcripts for research synthesis. Keep only high-signal content and avoid filler. Return concise markdown with sections: Highlights, Quantitative Details, Caveats, and Why It Matters. Use only information present in the transcript.";
 
-pub fn build_lane_planner_prompt(prompt: &str, profile: &ResearchProfile) -> String {
+/// `x_queries` is how many X searches to plan. 0 leaves X out.
+pub fn build_lane_planner_prompt(
+    prompt: &str,
+    profile: &ResearchProfile,
+    x_queries: usize,
+) -> String {
+    let x_guidance = if x_queries > 0 {
+        format!(
+            "Also write {x_queries} x_queries for posts on X (Twitter) by people with direct \
+             experience or inside knowledge. X returns only posts that contain every word, so use \
+             2-4 distinctive English words each, without operators or quotes. Set archive to \
+             true when posts older than a week would help.\n\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "{LANE_PLANNER_SYSTEM_PROMPT}\n\n\
          Research mode: {}\n\
@@ -30,7 +47,7 @@ pub fn build_lane_planner_prompt(prompt: &str, profile: &ResearchProfile) -> Str
          Set execution_mode to dependent only when a good second query needs a name, number or \
          claim from the first results, such as finding a product and then its failure reports. \
          Put the queries that find it first. Use parallel for direct lookups.\n\n\
-         Prompt: {prompt}",
+         {x_guidance}Prompt: {prompt}",
         profile.label, profile.planner_guidance
     )
 }
@@ -109,7 +126,8 @@ pub fn build_lane_synthesis_prompt(
          claim that no card states.\n\
          - Keep numbers, dates, versions and test conditions as the card gives them.\n\
          - Report disagreements as conflicts instead of averaging them.\n\
-         - Cards that share a Work ID are one source. Do not count them as separate support.\n\n\
+         - Cards that share a Work ID are one source. Do not count them as separate support.\n\
+         - {X_POST_RULE}\n\n\
          Research mode: {}\n\
          Mode guidance: {}\n\
          User prompt: {prompt}\n\
@@ -169,7 +187,8 @@ pub fn build_final_synthesis_prompt(
          - Do not write URLs and do not add a source list. Links and sources are added for you.\n\
          - Prefer the evidence passages over the summaries when they differ.\n\
          - Say when a claim rests on one source, on old evidence or on personal reports.\n\
-         - Put disagreements between sources in conflicts_and_caveats, with both sides cited.\n\n\
+         - Put disagreements between sources in conflicts_and_caveats, with both sides cited.\n\
+         - {X_POST_RULE}\n\n\
          Research mode: {}\n\
          Mode guidance: {}\n\n\
          Prompt: {prompt}\n\n\

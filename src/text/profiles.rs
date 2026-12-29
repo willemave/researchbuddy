@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::domain::{ResearchMode, SourceKind};
+use crate::domain::{ResearchMode, SourceKind, XLaneSize};
 
 const DINING_KEYWORDS: &[&str] = &[
     "restaurant",
@@ -133,6 +133,8 @@ pub struct ResearchProfile {
     pub exa_primary_category: bool,
     pub use_reddit_search: bool,
     pub use_hn_search: bool,
+    /// Size of the X lane unless the user chose one.
+    pub x_lane: XLaneSize,
     pub preferred_source_kinds: &'static [SourceKind],
     pub discouraged_source_kinds: &'static [SourceKind],
     pub youtube_results: usize,
@@ -182,6 +184,7 @@ pub fn profile_for_mode(mode: ResearchMode) -> ResearchProfile {
             exa_primary_category: false,
             use_reddit_search: true,
             use_hn_search: false,
+            x_lane: XLaneSize::Off,
             preferred_source_kinds: &[
                 SourceKind::Reddit,
                 SourceKind::Forum,
@@ -203,6 +206,7 @@ pub fn profile_for_mode(mode: ResearchMode) -> ResearchProfile {
             exa_primary_category: false,
             use_reddit_search: true,
             use_hn_search: false,
+            x_lane: XLaneSize::Off,
             preferred_source_kinds: &[
                 SourceKind::Blog,
                 SourceKind::Reddit,
@@ -224,6 +228,7 @@ pub fn profile_for_mode(mode: ResearchMode) -> ResearchProfile {
             exa_primary_category: false,
             use_reddit_search: true,
             use_hn_search: false,
+            x_lane: XLaneSize::Off,
             preferred_source_kinds: &[
                 SourceKind::Reddit,
                 SourceKind::Forum,
@@ -245,6 +250,7 @@ pub fn profile_for_mode(mode: ResearchMode) -> ResearchProfile {
             exa_primary_category: false,
             use_reddit_search: true,
             use_hn_search: true,
+            x_lane: XLaneSize::Small,
             preferred_source_kinds: &[
                 SourceKind::HackerNews,
                 SourceKind::Blog,
@@ -267,6 +273,7 @@ pub fn profile_for_mode(mode: ResearchMode) -> ResearchProfile {
             exa_primary_category: true,
             use_reddit_search: false,
             use_hn_search: false,
+            x_lane: XLaneSize::Off,
             preferred_source_kinds: &[SourceKind::Publication, SourceKind::Pdf, SourceKind::Web],
             discouraged_source_kinds: &[SourceKind::Youtube],
             youtube_results: 0,
@@ -283,6 +290,7 @@ pub fn profile_for_mode(mode: ResearchMode) -> ResearchProfile {
             exa_primary_category: false,
             use_reddit_search: false,
             use_hn_search: false,
+            x_lane: XLaneSize::Small,
             preferred_source_kinds: &[
                 SourceKind::Pdf,
                 SourceKind::Web,
@@ -304,6 +312,7 @@ pub fn profile_for_mode(mode: ResearchMode) -> ResearchProfile {
             exa_primary_category: false,
             use_reddit_search: true,
             use_hn_search: false,
+            x_lane: XLaneSize::Off,
             preferred_source_kinds: &[
                 SourceKind::Podcast,
                 SourceKind::Youtube,

@@ -18,8 +18,8 @@ use crate::constants::{
 };
 use crate::domain::{
     FollowupMemory, LaneSpec, PodcastTranscript, ResearchMode, ReviewRunRequest, ReviewRunResult,
-    ReviewRunStats, RunPaths, RunRecord, RunStatus, SourceCard, UsageSnapshot, UsageTracker,
-    YouTubeTranscript,
+    ReviewRunStats, RunPaths, RunRecord, RunStatus, SearchUsageSnapshot, SourceCard, UsageSnapshot,
+    UsageTracker, YouTubeTranscript,
 };
 use crate::llm::{build_transcript_summary_prompt, LlmRequest, LlmRunner, ModelTier};
 use crate::pipeline::evidence::EvidenceSet;
@@ -32,9 +32,11 @@ use crate::pipeline::search_state::{
 };
 use crate::pipeline::synthesis::{synthesize_lanes, synthesize_report, SynthesisCtx};
 use crate::pipeline::telemetry::TelemetryLog;
+use crate::pipeline::x_lane::XLane;
 use crate::providers::browser::{build_http_client, BrowserFetcher, LazyChromiumFetcher};
 use crate::providers::media::{
     podcast::{select_podcast_episodes, transcribe_podcast_episodes_with_timeout},
+    x::XClient,
     youtube::transcribe_youtube_videos_with_timeout,
 };
 use crate::providers::search::SearchProvider;
@@ -61,6 +63,8 @@ pub struct ReviewDeps {
     pub search_limiter: Arc<SearchLimiter>,
     pub http_client: reqwest::Client,
     pub browser: Arc<dyn BrowserFetcher>,
+    /// `None` without an X token.
+    pub x_client: Option<XClient>,
     pub reporter: Arc<dyn RunReporter>,
 }
 
@@ -131,6 +135,8 @@ impl ReviewDeps {
         )?);
         let storage = Storage::new(settings.database_path.clone());
         let browser: Arc<dyn BrowserFetcher> = Arc::new(LazyChromiumFetcher::new(allow_headful));
+        let x_client = (!settings.x_bearer_token.is_empty())
+            .then(|| XClient::new(http_client.clone(), settings.x_bearer_token.clone()));
         Ok(Self {
             settings,
             storage,
@@ -139,6 +145,7 @@ impl ReviewDeps {
             search_limiter: Arc::new(SearchLimiter::default()),
             http_client,
             browser,
+            x_client,
             reporter,
         })
     }
@@ -247,6 +254,8 @@ async fn execute_review_pipeline(
         telemetry: TelemetryLog::create(&run_paths.run)?,
     };
 
+    let x_lane = XLane::resolve(&ctx)?;
+
     // Run media collection (YouTube + Podcasts) in parallel with lane planning to minimize wall time.
     let yt_limit = deps
         .settings
@@ -272,6 +281,7 @@ async fn execute_review_pipeline(
             &request.prompt,
             profile,
             &deps.settings,
+            x_lane.as_ref().map_or(0, XLane::query_count),
             deps.llm.as_ref(),
             Some(usage_tracker),
             request.planner_model.as_deref(),
@@ -324,7 +334,13 @@ async fn execute_review_pipeline(
                 };
                 run_lane(&ctx, job)
             });
-    let lane_results = join_all(lane_futs).await;
+    let search_x = async {
+        match &x_lane {
+            Some(lane) => lane.run(&ctx, &lane_plan.x_queries).await,
+            None => None,
+        }
+    };
+    let (lane_results, x_posts) = tokio::join!(join_all(lane_futs), search_x);
 
     let mut evidence = EvidenceSet::default();
     for lane in &lane_results {
@@ -351,6 +367,11 @@ async fn execute_review_pipeline(
             bail!("{sample}; withholding unsupported synthesis");
         }
         bail!("no evidence could be retrieved from search or media sources; withholding unsupported synthesis");
+    }
+
+    // Added after the check above, because posts alone do not support a report.
+    if let Some(posts) = &x_posts {
+        evidence.add_lane(&ctx, posts);
     }
 
     let synthesis = SynthesisCtx {
@@ -731,6 +752,16 @@ fn log_usage_snapshot(snapshot: &UsageSnapshot) {
             ""
         };
         info!("Search spend total: ${cost:.6}{label}");
+    }
+    if let Some(posts) = snapshot.search_usage_by_provider.get("x") {
+        let authors = snapshot.content_usage_by_provider.get("x");
+        let cost = |usage: &SearchUsageSnapshot| usage.cost_total_usd.unwrap_or(0.0);
+        info!(
+            "X spend (estimated, part of the total): ${:.3} for {} posts and {} authors",
+            cost(posts) + authors.map_or(0.0, cost),
+            posts.returned_results,
+            authors.map_or(0, |usage| usage.returned_results)
+        );
     }
     if let Some(credits) = snapshot.search_credit_total {
         info!("Search credit total: {credits:.2}");

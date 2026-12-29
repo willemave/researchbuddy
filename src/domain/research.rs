@@ -79,12 +79,47 @@ impl fmt::Display for SearchProviderName {
     }
 }
 
+/// How much the X lane may search in one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum XLaneSize {
+    /// Send nothing to X.
+    Off,
+    /// 2 searches, at most $0.15.
+    Small,
+    /// 4 searches, at most $0.40.
+    Medium,
+    /// 6 searches and 2 threads, at most $1.00.
+    Large,
+}
+
+impl XLaneSize {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Small, Self::Medium, Self::Large];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let name = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|size| size.as_str().eq_ignore_ascii_case(name))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SourceKind {
     Youtube,
     Reddit,
     HackerNews,
+    X,
     Publication,
     Podcast,
     Forum,
@@ -100,6 +135,7 @@ impl SourceKind {
             Self::Youtube => "youtube",
             Self::Reddit => "reddit",
             Self::HackerNews => "hacker-news",
+            Self::X => "x",
             Self::Publication => "publication",
             Self::Podcast => "podcast",
             Self::Forum => "forum",
@@ -120,6 +156,11 @@ impl SourceKind {
         }
         if lowered.contains("news.ycombinator.com") {
             return Self::HackerNews;
+        }
+        // Compare the whole host: many others end in "x.com".
+        let host = lowered.split('/').nth(2).unwrap_or_default();
+        if matches!(host.trim_start_matches("www."), "x.com" | "twitter.com") {
+            return Self::X;
         }
         if [
             "arxiv.org",
@@ -259,6 +300,17 @@ pub struct LaneSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LanePlan {
     pub lanes: Vec<LaneSpec>,
+    /// Only asked for when the X lane is on.
+    #[serde(default)]
+    pub x_queries: Vec<XQuery>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XQuery {
+    pub query: String,
+    /// Search all of X instead of the last seven days.
+    #[serde(default)]
+    pub archive: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -460,4 +512,21 @@ pub struct FollowupMemory {
     pub synthesis_markdown: String,
     #[serde(default)]
     pub source_cards: Vec<SourceCard>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_x_hosts_are_x_posts() {
+        for (url, kind) in [
+            ("https://x.com/dana/status/1", SourceKind::X),
+            ("https://www.twitter.com/dana/status/1", SourceKind::X),
+            ("https://netflix.com/title/1", SourceKind::Web),
+            ("https://a.test/?via=https://x.com/dana", SourceKind::Web),
+        ] {
+            assert_eq!(SourceKind::infer(url, None), kind, "{url}");
+        }
+    }
 }

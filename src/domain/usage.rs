@@ -54,7 +54,7 @@ pub struct UsageSnapshot {
     pub search_credit_total: Option<f64>,
     pub search_cost_total_usd: Option<f64>,
     pub search_cost_any_estimated: bool,
-    /// Provider URL-to-content calls. Their cost is part of the search totals above.
+    /// Provider URL-to-content calls, and author lookups on X. Their cost is part of the search totals above.
     #[serde(default)]
     pub content_usage_by_provider: BTreeMap<String, SearchUsageSnapshot>,
 }

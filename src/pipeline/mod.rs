@@ -14,6 +14,7 @@ pub mod review;
 pub mod search_state;
 pub mod synthesis;
 pub mod telemetry;
+pub(crate) mod x_lane;
 
 pub use citations::*;
 pub use followup::*;

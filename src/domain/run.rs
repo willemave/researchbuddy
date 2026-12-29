@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::ResearchMode;
+use crate::domain::{ResearchMode, XLaneSize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,6 +82,9 @@ pub struct ReviewRunRequest {
     pub output_dir: PathBuf,
     #[serde(default)]
     pub research_mode: Option<ResearchMode>,
+    /// Overrides `X_LANE_SIZE` and the domain's default.
+    #[serde(default)]
+    pub x_lane: Option<XLaneSize>,
     #[serde(default)]
     pub planner_model: Option<String>,
     #[serde(default)]
