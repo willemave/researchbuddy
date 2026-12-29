@@ -31,7 +31,11 @@ pub fn run_doctor_checks(settings: &Settings) -> Vec<DoctorCheck> {
 }
 
 pub fn format_doctor_report(checks: &[DoctorCheck]) -> String {
-    let mut lines = vec!["# ResearchBuddy Doctor".to_string(), String::new()];
+    format_checks("# ResearchBuddy Doctor", checks)
+}
+
+fn format_checks(title: &str, checks: &[DoctorCheck]) -> String {
+    let mut lines = vec![title.to_string(), String::new()];
     for check in checks {
         let status = if check.ok { "OK" } else { "FAIL" };
         lines.push(format!("- [{status}] {}: {}", check.name, check.detail));
@@ -70,15 +74,7 @@ pub fn run_setup_repairs(settings: &Settings, storage: &Storage) -> (Vec<DoctorC
 }
 
 pub fn format_setup_report(actions: &[DoctorCheck]) -> String {
-    let mut lines = vec!["# ResearchBuddy Setup".to_string(), String::new()];
-    for action in actions {
-        let status = if action.ok { "OK" } else { "FAIL" };
-        lines.push(format!("- [{status}] {}: {}", action.name, action.detail));
-    }
-    let failures = actions.iter().filter(|c| !c.ok).count();
-    lines.push(String::new());
-    lines.push(format!("Failures: {failures}"));
-    lines.join("\n")
+    format_checks("# ResearchBuddy Setup", actions)
 }
 
 pub fn repair_stale_runs(storage: &Storage) -> usize {

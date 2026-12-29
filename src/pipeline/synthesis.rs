@@ -161,6 +161,10 @@ impl Packer {
 
     /// Add varied cards, one per work, until the target is full.
     fn fill(&mut self, cards: &[SourceCard], limits: PackLimits, settings: &Settings) {
+        // Cited sources can fill the pack already. Ordering the rest is the expensive part.
+        if self.cards.len() >= self.max_sources {
+            return;
+        }
         for card in ordered_source_cards(cards, settings) {
             if self.cards.len() >= self.max_sources {
                 break;

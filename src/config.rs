@@ -296,9 +296,8 @@ impl Settings {
             refinement_rounds: get_usize(env, "REFINEMENT_ROUNDS", 3, 1, 6),
 
             x_lane_size: EnvChoice::read(env, "X_LANE_SIZE", XLaneSize::parse),
-            x_bearer_token: X_TOKEN_KEYS
-                .iter()
-                .find_map(|key| get_str(env, key))
+            x_bearer_token: resolve_x_token_in_env(env)
+                .map(|(_, token)| token)
                 .unwrap_or_default(),
 
             reddit_search_enabled: get_bool(env, "REDDIT_SEARCH_ENABLED", true),

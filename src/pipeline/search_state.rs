@@ -12,7 +12,7 @@ use crate::config::Settings;
 use crate::pipeline::review::RunCtx;
 use crate::pipeline::telemetry::{SearchOutcome, SearchSource, TelemetryEvent};
 use crate::providers::search::SearchPage;
-use crate::retrieval::{canonical_url, reconcile, Discovery};
+use crate::retrieval::{canonical_url, Candidate, Discovery};
 
 /// Everything that changes what the provider returns. The provider itself is fixed per run.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -47,16 +47,15 @@ impl SharedSearchState {
     }
 
     /// Record which lane found each work, including works no lane goes on to read.
-    pub(crate) fn record_discoveries(&self, lane: &str, pages: &[SearchPage]) {
-        let ranked = reconcile(pages, &HashSet::new(), usize::MAX);
+    pub(crate) fn record_discoveries(&self, lane: &str, works: &[Candidate<'_>]) {
         let mut ledger = self
             .discoveries_by_key
             .lock()
             .expect("discoveries lock poisoned");
-        for hit in &ranked {
+        for work in works {
             let mut entry: Vec<Discovery> = Vec::new();
-            let known = hit.keys.iter().filter_map(|key| ledger.get(key)).flatten();
-            let found = hit.discoveries.iter().map(|found| Discovery {
+            let known = work.keys.iter().filter_map(|key| ledger.get(key)).flatten();
+            let found = work.discoveries.iter().map(|found| Discovery {
                 lane: Some(lane.to_string()),
                 ..found.clone()
             });
@@ -71,7 +70,7 @@ impl SharedSearchState {
                     entry.push(discovery);
                 }
             }
-            for key in &hit.keys {
+            for key in &work.keys {
                 ledger.insert(key.clone(), entry.clone());
             }
         }

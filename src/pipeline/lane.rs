@@ -25,7 +25,9 @@ use crate::pipeline::telemetry::{
 use crate::providers::media::hackernews::search_hn_pages;
 use crate::providers::media::reddit::{reddit_search_available, search_reddit_pages};
 use crate::providers::search::{SearchAttempt, SearchHit, SearchPage};
-use crate::retrieval::{expand_queries, rank_by_coverage, reconcile, CoveredHit, SentQuery};
+use crate::retrieval::{
+    expand_queries, group_hits, rank_by_coverage, rank_unclaimed, CoveredHit, SentQuery,
+};
 use crate::storage::{find_url_artifact, slugify};
 use crate::text::{distill_source_for_query, shape_query, ResearchProfile};
 
@@ -187,8 +189,7 @@ impl LaneRun<'_> {
                 if self.searches_left == 0 {
                     return StopReason::SearchBudgetUsed;
                 }
-                let pages = self.read.clone();
-                match self.next_queries(&pages, round, stage.queries).await {
+                match self.next_queries(0, round, stage.queries).await {
                     Ok(queries) => queries,
                     Err(stop_reason) => return stop_reason,
                 }
@@ -230,18 +231,16 @@ impl LaneRun<'_> {
         let mut first_batch = seed.selected;
         let mut unread =
             first_batch.split_off(initial_feedback_size(seed_budget, first_batch.len()));
-        let evidence = self.read_pages(first_batch).await;
+        self.read_pages(first_batch).await;
 
-        let stop_reason = self.refine(evidence, &mut unread).await;
+        let stop_reason = self.refine(&mut unread).await;
         self.read_pages(unread).await;
         stop_reason
     }
 
-    async fn refine(
-        &mut self,
-        mut evidence_tasks: Vec<UrlTask>,
-        unread: &mut Vec<Candidate>,
-    ) -> StopReason {
+    async fn refine(&mut self, unread: &mut Vec<Candidate>) -> StopReason {
+        // Only moves forward: a page dropped from the prompt must not return when the target grows.
+        let mut evidence_start = 0;
         let targets = refinement_targets(self.url_budget);
         for (target, round) in targets
             .into_iter()
@@ -257,7 +256,7 @@ impl LaneRun<'_> {
             if budget_left == 0 {
                 return StopReason::UrlBudgetFull;
             }
-            let queries = match self.next_queries(&evidence_tasks, round, usize::MAX).await {
+            let queries = match self.next_queries(evidence_start, round, usize::MAX).await {
                 Ok(queries) => queries,
                 Err(stop_reason) => return stop_reason,
             };
@@ -266,22 +265,22 @@ impl LaneRun<'_> {
                 continue;
             }
             unread.extend(batch.split_off(initial_feedback_size(target, batch.len())));
-            evidence_tasks.extend(self.read_pages(batch).await);
-            let extra = evidence_tasks.len().saturating_sub(target);
-            evidence_tasks.drain(..extra);
+            self.read_pages(batch).await;
+            evidence_start = evidence_start.max(self.read.len().saturating_sub(target));
         }
         StopReason::RoundLimit
     }
 
-    /// Ask for the queries of a refinement round, or say why the lane should stop.
+    /// Ask for the queries of a refinement round, or say why the lane should stop. The prompt
+    /// quotes the pages read from `evidence_start` on.
     async fn next_queries(
         &mut self,
-        pages: &[UrlTask],
+        evidence_start: usize,
         round: usize,
         limit: usize,
     ) -> Result<Vec<SearchQuery>, StopReason> {
         let ctx = self.ctx;
-        let passages = self.attributed_passages(pages);
+        let passages = self.attributed_passages(&self.read[evidence_start..]);
         if passages.is_empty() {
             return Err(StopReason::NoReadableEvidence);
         }
@@ -466,8 +465,9 @@ impl LaneRun<'_> {
         pages.extend(self.native_pages(hn, SearchSource::HackerNews, round));
         self.searches_left = self.searches_left.saturating_sub(requests_sent);
 
-        ctx.searches.record_discoveries(&self.job.lane.name, &pages);
-        let ranked = reconcile(&pages, &ctx.searches.claimed(), usize::MAX);
+        let works = group_hits(&pages);
+        ctx.searches.record_discoveries(&self.job.lane.name, &works);
+        let ranked = rank_unclaimed(works, &ctx.searches.claimed(), usize::MAX);
         let candidate_count = ranked.len();
         let sent: Vec<SentQuery> = web_queries
             .iter()
@@ -595,8 +595,7 @@ impl LaneRun<'_> {
 
     /// Read pages. One that fails is replaced by another URL of the same work, or else by the
     /// next best unused result.
-    async fn read_pages(&mut self, mut batch: Vec<Candidate>) -> Vec<UrlTask> {
-        let mut read = Vec::new();
+    async fn read_pages(&mut self, mut batch: Vec<Candidate>) {
         while !batch.is_empty() {
             let usable = read_batch(self.ctx, &batch).await;
             let mut alternates = Vec::new();
@@ -604,7 +603,7 @@ impl LaneRun<'_> {
             for (candidate, ok) in batch.into_iter().zip(usable) {
                 if ok {
                     self.purposes_met.extend(&candidate.purposes);
-                    read.push(candidate.task);
+                    self.read.push(candidate.task);
                 } else if let Some(alternate) = candidate.next_version() {
                     alternates.push(alternate);
                 } else {
@@ -615,8 +614,6 @@ impl LaneRun<'_> {
             batch = alternates;
             batch.extend(self.take_backfill(lost));
         }
-        self.read.extend(read.iter().cloned());
-        read
     }
 
     fn take_backfill(&mut self, wanted: usize) -> Vec<Candidate> {

@@ -36,6 +36,14 @@ pub struct SkillInstallResult {
     pub next_steps: Vec<String>,
 }
 
+enum InstallOutcome {
+    Failed(String),
+    AlreadyInstalled,
+    Blocked,
+    WouldInstall { replace: bool },
+    Installed,
+}
+
 pub fn install_skill(request: &SkillInstallRequest) -> SkillInstallResult {
     let source_path = request
         .source_path
@@ -43,136 +51,97 @@ pub fn install_skill(request: &SkillInstallRequest) -> SkillInstallResult {
         .map(|p| expand_tilde(&p.to_string_lossy()))
         .or_else(resolve_default_research_skill_dir);
     let target_path = resolve_target_path(request);
-    let next_steps = build_next_steps(&request.agent);
 
-    let Some(source_path) = source_path else {
-        return SkillInstallResult {
-            ok: false,
-            status: "failed".into(),
-            agent: request.agent.clone(),
-            skill_name: RESEARCH_SKILL_NAME.into(),
-            scope: request.scope.clone(),
-            method: request.method.clone(),
-            source_path: None,
-            target_path,
-            detail: "research skill source not found; pass --source or reinstall ResearchBuddy"
-                .into(),
-            next_steps: vec![],
-        };
+    let (ok, status, detail) = match install(request, source_path.as_deref(), &target_path) {
+        InstallOutcome::Failed(message) => (false, "failed", message),
+        InstallOutcome::AlreadyInstalled => (
+            true,
+            "already_installed",
+            "target already points at the ResearchBuddy skill".into(),
+        ),
+        InstallOutcome::Blocked => (
+            false,
+            "blocked",
+            "target already exists; rerun with --force to replace it".into(),
+        ),
+        InstallOutcome::WouldInstall { replace } => {
+            let action = if replace { "replace" } else { "install" };
+            (
+                true,
+                "would_install",
+                format!("would {action} {}", target_path.display()),
+            )
+        }
+        InstallOutcome::Installed => (
+            true,
+            "installed",
+            format!("installed {} at {}", request.method, target_path.display()),
+        ),
     };
-
-    if !is_valid_skill_dir(&source_path) {
-        return SkillInstallResult {
-            ok: false,
-            status: "failed".into(),
-            agent: request.agent.clone(),
-            skill_name: RESEARCH_SKILL_NAME.into(),
-            scope: request.scope.clone(),
-            method: request.method.clone(),
-            source_path: Some(source_path.clone()),
-            target_path,
-            detail: format!(
-                "source path is not a skill directory with SKILL.md: {}",
-                source_path.display()
-            ),
-            next_steps: vec![],
-        };
-    }
-
-    let existing_status = classify_existing_target(&target_path, &source_path);
-    if existing_status == "same" {
-        return SkillInstallResult {
-            ok: true,
-            status: "already_installed".into(),
-            agent: request.agent.clone(),
-            skill_name: RESEARCH_SKILL_NAME.into(),
-            scope: request.scope.clone(),
-            method: request.method.clone(),
-            source_path: Some(source_path),
-            target_path,
-            detail: "target already points at the ResearchBuddy skill".into(),
-            next_steps,
-        };
-    }
-
-    if existing_status == "conflict" && !request.force {
-        return SkillInstallResult {
-            ok: false,
-            status: "blocked".into(),
-            agent: request.agent.clone(),
-            skill_name: RESEARCH_SKILL_NAME.into(),
-            scope: request.scope.clone(),
-            method: request.method.clone(),
-            source_path: Some(source_path),
-            target_path,
-            detail: "target already exists; rerun with --force to replace it".into(),
-            next_steps: vec![],
-        };
-    }
-
-    if request.dry_run {
-        let action = if existing_status == "conflict" && request.force {
-            "replace"
+    SkillInstallResult {
+        ok,
+        status: status.into(),
+        agent: request.agent.clone(),
+        skill_name: RESEARCH_SKILL_NAME.into(),
+        scope: request.scope.clone(),
+        method: request.method.clone(),
+        source_path,
+        target_path,
+        detail,
+        next_steps: if ok {
+            build_next_steps(&request.agent)
         } else {
-            "install"
-        };
-        return SkillInstallResult {
-            ok: true,
-            status: "would_install".into(),
-            agent: request.agent.clone(),
-            skill_name: RESEARCH_SKILL_NAME.into(),
-            scope: request.scope.clone(),
-            method: request.method.clone(),
-            source_path: Some(source_path),
-            target_path: target_path.clone(),
-            detail: format!("would {action} {}", target_path.display()),
-            next_steps,
-        };
+            vec![]
+        },
     }
+}
 
+fn install(
+    request: &SkillInstallRequest,
+    source: Option<&Path>,
+    target_path: &Path,
+) -> InstallOutcome {
+    let Some(source_path) = source else {
+        return InstallOutcome::Failed(
+            "research skill source not found; pass --source or reinstall ResearchBuddy".into(),
+        );
+    };
+    if !is_valid_skill_dir(source_path) {
+        return InstallOutcome::Failed(format!(
+            "source path is not a skill directory with SKILL.md: {}",
+            source_path.display()
+        ));
+    }
+    let replace = match classify_existing_target(target_path, source_path) {
+        Existing::Same => return InstallOutcome::AlreadyInstalled,
+        Existing::Conflict if !request.force => return InstallOutcome::Blocked,
+        Existing::Conflict => true,
+        Existing::Missing => false,
+    };
+    if request.dry_run {
+        return InstallOutcome::WouldInstall { replace };
+    }
     let write_res: std::io::Result<()> = (|| {
         if let Some(parent) = target_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        if existing_status == "conflict" {
-            remove_target(&target_path)?;
+        if replace {
+            remove_target(target_path)?;
         }
         if request.method == "symlink" {
             #[cfg(unix)]
-            std::os::unix::fs::symlink(&source_path, &target_path)?;
+            std::os::unix::fs::symlink(source_path, target_path)?;
             #[cfg(not(unix))]
-            copy_dir_all(&source_path, &target_path)?;
+            copy_dir_all(source_path, target_path)?;
         } else {
-            copy_dir_all(&source_path, &target_path)?;
+            copy_dir_all(source_path, target_path)?;
         }
         Ok(())
     })();
 
     match write_res {
-        Ok(()) => SkillInstallResult {
-            ok: true,
-            status: "installed".into(),
-            agent: request.agent.clone(),
-            skill_name: RESEARCH_SKILL_NAME.into(),
-            scope: request.scope.clone(),
-            method: request.method.clone(),
-            source_path: Some(source_path),
-            target_path: target_path.clone(),
-            detail: format!("installed {} at {}", request.method, target_path.display()),
-            next_steps,
-        },
-        Err(err) => SkillInstallResult {
-            ok: false,
-            status: "failed".into(),
-            agent: request.agent.clone(),
-            skill_name: RESEARCH_SKILL_NAME.into(),
-            scope: request.scope.clone(),
-            method: request.method.clone(),
-            source_path: Some(source_path),
-            target_path,
-            detail: format!("install failed: {err}"),
-            next_steps: vec![],
-        },
+        Ok(()) => InstallOutcome::Installed,
+        Err(err) => InstallOutcome::Failed(format!("install failed: {err}")),
     }
 }
 
@@ -250,16 +219,22 @@ fn is_valid_skill_dir(path: &Path) -> bool {
     path.is_dir() && path.join("SKILL.md").is_file()
 }
 
-fn classify_existing_target(target: &Path, source: &Path) -> &'static str {
+enum Existing {
+    Missing,
+    Same,
+    Conflict,
+}
+
+fn classify_existing_target(target: &Path, source: &Path) -> Existing {
     if !target.exists() && fs::symlink_metadata(target).is_err() {
-        return "missing";
+        return Existing::Missing;
     }
     if let (Ok(t), Ok(s)) = (fs::canonicalize(target), fs::canonicalize(source)) {
         if t == s {
-            return "same";
+            return Existing::Same;
         }
     }
-    "conflict"
+    Existing::Conflict
 }
 
 fn remove_target(target: &Path) -> std::io::Result<()> {

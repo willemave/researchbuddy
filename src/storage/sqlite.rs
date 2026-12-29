@@ -126,72 +126,16 @@ impl Storage {
             }
         }
 
-        tx.execute(
-            "INSERT INTO runs (run_id, prompt, created_at, status, max_urls, max_agents, headful, output_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                run.run_id,
-                run.prompt,
-                run.created_at.to_rfc3339(),
-                run.status.as_str(),
-                run.max_urls as i64,
-                run.max_agents as i64,
-                if run.headful { 1i64 } else { 0i64 },
-                run.output_dir.to_string_lossy().as_ref(),
-            ],
-        )?;
-        tx.execute(
-            "INSERT INTO current_run (scope, run_id, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(scope) DO UPDATE SET
-                 run_id = excluded.run_id,
-                 updated_at = excluded.updated_at",
-            params![scope, run.run_id, Utc::now().to_rfc3339()],
-        )?;
-        tx.execute(
-            "INSERT INTO run_runtime (run_id, pid, log_path, started_at, updated_at, finished_at, exit_code)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(run_id) DO UPDATE SET
-                 pid = excluded.pid,
-                 log_path = excluded.log_path,
-                 started_at = excluded.started_at,
-                 updated_at = excluded.updated_at,
-                 finished_at = COALESCE(run_runtime.finished_at, excluded.finished_at),
-                 exit_code = COALESCE(run_runtime.exit_code, excluded.exit_code)",
-            params![
-                runtime.run_id,
-                runtime.pid.map(|p| p as i64),
-                runtime
-                    .log_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().to_string()),
-                runtime.started_at.to_rfc3339(),
-                runtime.updated_at.to_rfc3339(),
-                runtime.finished_at.map(|t| t.to_rfc3339()),
-                runtime.exit_code,
-            ],
-        )?;
+        create_run_on(&tx, run)?;
+        set_current_run_id_on(&tx, &run.run_id, scope)?;
+        upsert_run_runtime_on(&tx, runtime)?;
         tx.commit()?;
         Ok(None)
     }
 
     pub fn create_run(&self, run: &RunRecord) -> Result<()> {
         let conn = self.open()?;
-        conn.execute(
-            "INSERT INTO runs (run_id, prompt, created_at, status, max_urls, max_agents, headful, output_dir)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                run.run_id,
-                run.prompt,
-                run.created_at.to_rfc3339(),
-                run.status.as_str(),
-                run.max_urls as i64,
-                run.max_agents as i64,
-                if run.headful { 1i64 } else { 0i64 },
-                run.output_dir.to_string_lossy().as_ref(),
-            ],
-        )?;
-        Ok(())
+        create_run_on(&conn, run)
     }
 
     pub fn fetch_run(&self, run_id: &str) -> Result<Option<RunRecord>> {
@@ -245,15 +189,7 @@ impl Storage {
     pub fn set_current_run_id(&self, run_id: &str, scope: &str) -> Result<()> {
         self.init_db()?;
         let conn = self.open()?;
-        conn.execute(
-            "INSERT INTO current_run (scope, run_id, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(scope) DO UPDATE SET
-                 run_id = excluded.run_id,
-                 updated_at = excluded.updated_at",
-            params![scope, run_id, Utc::now().to_rfc3339()],
-        )?;
-        Ok(())
+        set_current_run_id_on(&conn, run_id, scope)
     }
 
     pub fn fetch_current_run_id(&self, scope: &str) -> Result<Option<String>> {
@@ -271,27 +207,7 @@ impl Storage {
     pub fn upsert_run_runtime(&self, runtime: &RunRuntimeRecord) -> Result<()> {
         self.init_db()?;
         let conn = self.open()?;
-        conn.execute(
-            "INSERT INTO run_runtime (run_id, pid, log_path, started_at, updated_at, finished_at, exit_code)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(run_id) DO UPDATE SET
-                 pid = excluded.pid,
-                 log_path = excluded.log_path,
-                 started_at = excluded.started_at,
-                 updated_at = excluded.updated_at,
-                 finished_at = COALESCE(run_runtime.finished_at, excluded.finished_at),
-                 exit_code = COALESCE(run_runtime.exit_code, excluded.exit_code)",
-            params![
-                runtime.run_id,
-                runtime.pid.map(|p| p as i64),
-                runtime.log_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-                runtime.started_at.to_rfc3339(),
-                runtime.updated_at.to_rfc3339(),
-                runtime.finished_at.map(|t| t.to_rfc3339()),
-                runtime.exit_code,
-            ],
-        )?;
-        Ok(())
+        upsert_run_runtime_on(&conn, runtime)
     }
 
     pub fn fetch_run_runtime(&self, run_id: &str) -> Result<Option<RunRuntimeRecord>> {
@@ -450,6 +366,62 @@ impl Storage {
     }
 }
 
+// These take the connection, so that admission can run all three in one transaction.
+
+fn create_run_on(conn: &Connection, run: &RunRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO runs (run_id, prompt, created_at, status, max_urls, max_agents, headful, output_dir)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run.run_id,
+            run.prompt,
+            run.created_at.to_rfc3339(),
+            run.status.as_str(),
+            run.max_urls as i64,
+            run.max_agents as i64,
+            if run.headful { 1i64 } else { 0i64 },
+            run.output_dir.to_string_lossy().as_ref(),
+        ],
+    )?;
+    Ok(())
+}
+
+fn set_current_run_id_on(conn: &Connection, run_id: &str, scope: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO current_run (scope, run_id, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(scope) DO UPDATE SET
+             run_id = excluded.run_id,
+             updated_at = excluded.updated_at",
+        params![scope, run_id, Utc::now().to_rfc3339()],
+    )?;
+    Ok(())
+}
+
+fn upsert_run_runtime_on(conn: &Connection, runtime: &RunRuntimeRecord) -> Result<()> {
+    conn.execute(
+        "INSERT INTO run_runtime (run_id, pid, log_path, started_at, updated_at, finished_at, exit_code)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(run_id) DO UPDATE SET
+             pid = excluded.pid,
+             log_path = excluded.log_path,
+             started_at = excluded.started_at,
+             updated_at = excluded.updated_at,
+             finished_at = COALESCE(run_runtime.finished_at, excluded.finished_at),
+             exit_code = COALESCE(run_runtime.exit_code, excluded.exit_code)",
+        params![
+            runtime.run_id,
+            runtime.pid.map(|p| p as i64),
+            runtime.log_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            runtime.started_at.to_rfc3339(),
+            runtime.updated_at.to_rfc3339(),
+            runtime.finished_at.map(|t| t.to_rfc3339()),
+            runtime.exit_code,
+        ],
+    )?;
+    Ok(())
+}
+
 fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
     let created_raw: String = row.get(2)?;
     let status_raw: String = row.get(3)?;
@@ -498,6 +470,48 @@ fn parse_timestamp(raw: &str) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_admission_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new(dir.path().join("t.db"));
+        let now = Utc::now();
+        let admit = |run_id: &str| {
+            let run = RunRecord {
+                run_id: run_id.into(),
+                prompt: "p".into(),
+                created_at: now,
+                status: RunStatus::InProgress,
+                max_urls: 1,
+                max_agents: 1,
+                headful: false,
+                output_dir: "out".into(),
+            };
+            let runtime = RunRuntimeRecord {
+                run_id: run_id.into(),
+                pid: None,
+                log_path: None,
+                started_at: now,
+                updated_at: now,
+                finished_at: None,
+                exit_code: None,
+            };
+            storage.admit_start_run(&run, &runtime, "default", |_| false)
+        };
+        admit("first").unwrap();
+        let conn = storage.open().unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_last_write BEFORE INSERT ON run_runtime
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+        )
+        .unwrap();
+        assert!(admit("second").is_err());
+        assert!(storage.fetch_run("second").unwrap().is_none());
+        assert_eq!(
+            storage.fetch_current_run_id("default").unwrap().as_deref(),
+            Some("first")
+        );
+    }
 
     #[test]
     fn roundtrip_run_urls_and_runtime() {

@@ -135,12 +135,12 @@ struct Listed<'a> {
 }
 
 #[derive(Default)]
-struct Candidate<'a> {
+pub(crate) struct Candidate<'a> {
     /// One entry per canonical URL, in the order found.
     versions: Vec<(String, Vec<&'a SearchHit>)>,
-    keys: Vec<String>,
+    pub(crate) keys: Vec<String>,
     lists: HashSet<usize>,
-    discoveries: Vec<Discovery>,
+    pub(crate) discoveries: Vec<Discovery>,
     score: f64,
 }
 
@@ -216,6 +216,11 @@ fn merge_hits(hits: &[&SearchHit]) -> SearchHit {
 /// Fuse result lists into works that share no key with `seen`, best first.
 /// Supply pages in planner order. Network completion order must not break ties.
 pub fn reconcile(pages: &[SearchPage], seen: &HashSet<String>, limit: usize) -> Vec<RankedHit> {
+    rank_unclaimed(group_hits(pages), seen, limit)
+}
+
+/// The works that the result lists contain, in the order found.
+pub(crate) fn group_hits(pages: &[SearchPage]) -> Vec<Candidate<'_>> {
     let mut groups = WorkGroups::default();
     let mut listed = Vec::new();
     let mut lists_seen = HashSet::new();
@@ -255,6 +260,16 @@ pub fn reconcile(pages: &[SearchPage], seen: &HashSet<String>, limit: usize) -> 
         candidates[slot].add(item, page);
     }
 
+    candidates
+}
+
+/// Rank the works that share no key with `seen`. They must be excluded first, because a claimed
+/// page would otherwise push down other pages of its host.
+pub(crate) fn rank_unclaimed(
+    candidates: Vec<Candidate<'_>>,
+    seen: &HashSet<String>,
+    limit: usize,
+) -> Vec<RankedHit> {
     let mut ranked: Vec<RankedHit> = candidates
         .into_iter()
         .filter(|c| !c.keys.iter().any(|key| seen.contains(key)))
@@ -336,6 +351,20 @@ mod tests {
             [2, 1]
         );
     }
+    #[test]
+    fn a_claimed_page_does_not_push_down_others_of_its_host() {
+        let pages = [page(
+            "q",
+            &["https://a.test/1", "https://a.test/2", "https://b.test/1"],
+        )];
+        let seen = HashSet::from([canonical_url("https://a.test/1").unwrap()]);
+        let urls: Vec<_> = rank_unclaimed(group_hits(&pages), &seen, usize::MAX)
+            .into_iter()
+            .map(|r| r.hit.url)
+            .collect();
+        assert_eq!(urls, ["https://a.test/2", "https://b.test/1"]);
+    }
+
     #[test]
     fn two_widely_returned_papers_can_share_a_host() {
         let one = page(
