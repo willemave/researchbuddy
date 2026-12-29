@@ -99,10 +99,21 @@ fn is_relevant(hit: &RankedHit, query: &str) -> bool {
     exact.iter().all(|t| found.contains(t)) && shared * 3 >= words.len()
 }
 
-/// Lowercase words, with hyphens closed up (`WH-1000XM5` is `wh1000xm5`) and plurals cut.
+/// Lowercase words with plurals cut. Hyphens are closed up (`WH-1000XM5` is `wh1000xm5`), except
+/// between digits, so dates and ranges keep their years.
 fn terms(text: &str) -> HashSet<String> {
-    text.to_lowercase()
-        .replace('-', "")
+    let mut joined = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '-' {
+            joined.extend(c.to_lowercase());
+        } else if joined.ends_with(|p: char| p.is_ascii_digit())
+            && chars.peek().is_some_and(char::is_ascii_digit)
+        {
+            joined.push(' ');
+        }
+    }
+    joined
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(|w| w.strip_suffix('s').unwrap_or(w).to_string())
@@ -128,6 +139,14 @@ mod tests {
                 })
                 .collect(),
             usage: SearchUsage::default(),
+        }
+    }
+
+    #[test]
+    fn dates_and_ranges_keep_their_years() {
+        let found = terms("Sony WH-1000XM5, 2026-12-01, tested 2024-2025");
+        for term in ["wh1000xm5", "2026", "2024", "2025"] {
+            assert!(found.contains(term), "{term}");
         }
     }
 

@@ -23,6 +23,10 @@ const MIN_REPLIES_FOR_THREAD: u64 = 3;
 /// X accepts 512 characters, and the filters need some of them.
 const MAX_QUERY_CHARS: usize = 300;
 const RECENT_SEARCH_DAYS: i64 = 7;
+/// Without a start, archive search covers only the last 30 days. This is X's first day.
+const ARCHIVE_START: &str = "2006-03-21T00:00:00Z";
+/// X allows one archive search per second.
+const ARCHIVE_INTERVAL: Duration = Duration::from_millis(1_100);
 
 /// What one run may request. X serves at least 10 posts per search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,21 +39,35 @@ pub struct XPlan {
 }
 
 impl XPlan {
+    pub const SMALL: Self = Self {
+        queries: 2,
+        posts_per_query: 10,
+        authors: 5,
+        threads: 0,
+        replies_per_thread: 0,
+    };
+    const MEDIUM: Self = Self {
+        queries: 4,
+        posts_per_query: 15,
+        authors: 10,
+        ..Self::SMALL
+    };
+    const LARGE: Self = Self {
+        queries: 6,
+        posts_per_query: 20,
+        authors: 20,
+        threads: 2,
+        replies_per_thread: 20,
+    };
+
     /// `None` when the lane is off.
     pub fn for_size(size: XLaneSize) -> Option<Self> {
-        let (queries, posts_per_query, authors, threads, replies_per_thread) = match size {
-            XLaneSize::Off => return None,
-            XLaneSize::Small => (2, 10, 5, 0, 0),
-            XLaneSize::Medium => (4, 15, 10, 0, 0),
-            XLaneSize::Large => (6, 20, 20, 2, 20),
-        };
-        Some(Self {
-            queries,
-            posts_per_query,
-            authors,
-            threads,
-            replies_per_thread,
-        })
+        match size {
+            XLaneSize::Off => None,
+            XLaneSize::Small => Some(Self::SMALL),
+            XLaneSize::Medium => Some(Self::MEDIUM),
+            XLaneSize::Large => Some(Self::LARGE),
+        }
     }
 
     fn max_posts(&self) -> usize {
@@ -224,13 +242,16 @@ impl XClient {
         let max_results = max.to_string();
         // No `expansions=author_id`: X bills every author it returns. Authors of the posts that
         // are kept are looked up once at the end.
-        let params = [
+        let mut params = vec![
             ("query", query),
             ("max_results", max_results.as_str()),
             ("sort_order", "relevancy"),
             ("tweet.fields", POST_FIELDS),
         ];
         let path = if archive { "all" } else { "recent" };
+        if archive {
+            params.push(("start_time", ARCHIVE_START));
+        }
         let body = self.get(&format!("/tweets/search/{path}"), &params).await?;
         let items = body["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         Ok(items
@@ -280,6 +301,7 @@ impl XClient {
                 users: plan.authors,
             },
             archive_refused: false,
+            last_archive_search: None,
             stopped: false,
             attempts: Vec::new(),
         };
@@ -316,7 +338,8 @@ impl XClient {
         ids.dedup();
         let mut authors = HashMap::new();
         let mut author_lookup = None;
-        if !ids.is_empty() && !lane.stopped && lane.left.take_users(ids.len()) {
+        // Tried even after a rate limit, which X counts separately for searches and lookups.
+        if !ids.is_empty() && lane.left.take_users(ids.len()) {
             match self.authors(&ids).await {
                 Ok(found) => {
                     author_lookup = Some(billed(ids.len(), found.len(), USD_PER_USER));
@@ -340,6 +363,7 @@ struct Lane<'a> {
     client: &'a XClient,
     left: Allowance,
     archive_refused: bool,
+    last_archive_search: Option<Instant>,
     stopped: bool,
     attempts: Vec<SearchAttempt>,
 }
@@ -356,6 +380,10 @@ impl Lane<'_> {
         });
         let archive = archive && !self.archive_refused;
         if archive {
+            if let Some(last) = self.last_archive_search {
+                tokio::time::sleep(ARCHIVE_INTERVAL.saturating_sub(last.elapsed())).await;
+            }
+            self.last_archive_search = Some(Instant::now());
             result = self.client.search(query, max, true).await;
             // Not every X plan includes the archive.
             self.archive_refused = result.as_ref().is_err_and(XError::is_refusal);
@@ -466,15 +494,15 @@ fn is_promotional(text: &str) -> bool {
     const MAX_TAGS: usize = 3;
     const MARKERS: &[&str] = &[
         "giveaway",
-        "airdrop",
+        "claim your airdrop",
         "promo code",
         "discount code",
-        "use code",
+        "use my code",
         "link in bio",
-        "affiliate",
+        "affiliate link",
         "sign up now",
         "limited time offer",
-        "dm me",
+        "dm me for",
     ];
     let lowered = text.to_lowercase();
     let tags = text
@@ -530,7 +558,10 @@ fn to_source(post: &Post, author: Option<&Author>, replies: Option<&Vec<Post>>) 
         lines.extend([String::new(), "## Replies".to_string()]);
         lines.extend(replies.iter().map(|reply| {
             let text = reply.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            format!("- {text} ({} likes)", reply.likes)
+            format!(
+                "- Reply from another account: {text} ({} likes)",
+                reply.likes
+            )
         }));
     }
     XSource {
@@ -539,5 +570,30 @@ fn to_source(post: &Post, author: Option<&Author>, replies: Option<&Vec<Post>>) 
         markdown: lines.join("\n"),
         published_date: post.created_at.clone(),
         query: post.query.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_adverts_but_not_posts_that_share_a_word_with_them() {
+        for advert in [
+            "Huge giveaway today, follow and repost to win",
+            "Best keyboard ever, affiliate link below for all of you",
+            "one two three four five #a #b #c #d",
+            "Too short https://a.test/",
+        ] {
+            assert!(is_promotional(advert), "{advert}");
+        }
+        for useful in [
+            "I use Codex daily and it fixed our flaky tests",
+            "We use code review bots on every pull request",
+            "AirDrop fails between my Mac and phone since the update",
+            "The affiliated lab published different benchmark numbers last week",
+        ] {
+            assert!(!is_promotional(useful), "{useful}");
+        }
     }
 }

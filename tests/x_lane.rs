@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use wiremock::matchers::path;
+use wiremock::matchers::{path, query_param};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use researchbuddy::domain::{LlmUsage, ResearchMode, ReviewRunRequest, XLaneSize, XQuery};
@@ -156,6 +156,29 @@ async fn archive_searches_fall_back_and_refusals_stop_the_lane() {
         [ARCHIVE, RECENT, RECENT, "/users"]
     );
     assert_eq!(results.sources.len(), 5);
+
+    // A rate limit on searches must not cost the kept posts their authors.
+    let limited = MockServer::start().await;
+    Mock::given(path(ARCHIVE))
+        .and(query_param("start_time", "2006-03-21T00:00:00Z"))
+        .respond_with(posts)
+        .up_to_n_times(1)
+        .mount(&limited)
+        .await;
+    Mock::given(path(ARCHIVE))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&limited)
+        .await;
+    Mock::given(path("/users"))
+        .respond_with(users)
+        .mount(&limited)
+        .await;
+    let started = std::time::Instant::now();
+    let results = collect(&limited, XLaneSize::Medium, true).await;
+    assert_eq!(paths(&limited).await, [ARCHIVE, ARCHIVE, "/users"]);
+    assert!(started.elapsed().as_secs_f64() >= 1.0);
+    assert!(!results.sources.is_empty());
+    assert!(results.sources.iter().all(|s| s.url.contains("/user9")));
 
     let no_credit = MockServer::start().await;
     Mock::given(path(RECENT))

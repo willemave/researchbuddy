@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use anyhow::Result;
 
 use crate::config::Settings;
-use crate::domain::{LanePlan, LaneSpec, SearchQuery, UsageTracker};
+use crate::domain::{ExecutionMode, LanePlan, LaneSpec, SearchQuery, UsageTracker};
 use crate::llm::{
     build_lane_planner_prompt, lane_plan_schema, run_structured, LlmRequest, LlmRunner,
 };
@@ -94,6 +94,13 @@ fn merge_lane_cluster(cluster: Vec<LaneSpec>, settings: &Settings) -> LaneSpec {
         .cloned()
         .expect("non-empty lane cluster");
 
+    // Reading in stages also works for a lane that does not need it, but not the other way round.
+    let is_dependent = |lane: &LaneSpec| lane.execution_mode == ExecutionMode::Dependent;
+    let execution_mode = if cluster.iter().any(is_dependent) {
+        ExecutionMode::Dependent
+    } else {
+        ExecutionMode::Parallel
+    };
     let max_budget = cluster.iter().filter_map(|l| l.url_budget).max();
 
     let combined_queries: Vec<SearchQuery> =
@@ -108,7 +115,7 @@ fn merge_lane_cluster(cluster: Vec<LaneSpec>, settings: &Settings) -> LaneSpec {
             settings,
         ),
         url_budget: max_budget,
-        execution_mode: primary.execution_mode,
+        execution_mode,
     }
 }
 
@@ -164,4 +171,39 @@ pub fn query_utility_score(query: &SearchQuery) -> f64 {
         .collect();
     let rationale_bonus = query.rationale.split_whitespace().count().min(12);
     (unique_tokens.len() + rationale_bonus) as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merging_keeps_a_lane_that_must_read_in_stages() {
+        let lane = |queries: &[&str], execution_mode| LaneSpec {
+            name: "Noise".into(),
+            goal: "Measured noise".into(),
+            seed_queries: queries
+                .iter()
+                .map(|query| SearchQuery {
+                    query: (*query).into(),
+                    rationale: String::new(),
+                    purpose: Default::default(),
+                })
+                .collect(),
+            url_budget: Some(4),
+            execution_mode,
+        };
+        let settings = Settings::from_env_map(&Default::default());
+        let merged = merge_lane_cluster(
+            vec![
+                lane(
+                    &["dishwasher noise dB test", "quiet dishwasher review"],
+                    ExecutionMode::Parallel,
+                ),
+                lane(&["noise"], ExecutionMode::Dependent),
+            ],
+            &settings,
+        );
+        assert_eq!(merged.execution_mode, ExecutionMode::Dependent);
+    }
 }
