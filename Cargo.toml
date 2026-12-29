@@ -38,6 +38,7 @@ tiktoken-rs = "0.6"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+trafilatura = "0.6"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 which = "7"

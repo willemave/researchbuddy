@@ -8,10 +8,39 @@ use dom_smoothie::Readability;
 use html_to_markdown_rs::convert;
 use scraper::{Html, Selector};
 
+use crate::providers::challenge::visible_text;
+
+/// Pages with less visible text than this have nothing for a second extractor to find.
+const MIN_VISIBLE_WORDS_FOR_FALLBACK: usize = 150;
+/// Readability kept too little when it has under this share of the visible words.
+const THIN_SHARE_OF_VISIBLE_WORDS: f64 = 0.3;
+
+/// Which extractor produced the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtractionStrategy {
+    Readability,
+    Trafilatura,
+    /// The whole body, menus included.
+    RawConvert,
+    /// Only the page's title and description.
+    Metadata,
+}
+
+impl ExtractionStrategy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Readability => "readability",
+            Self::Trafilatura => "trafilatura",
+            Self::RawConvert => "raw-convert",
+            Self::Metadata => "metadata",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractedMarkdown {
     pub markdown: String,
-    pub strategy: &'static str,
+    pub strategy: ExtractionStrategy,
 }
 
 pub fn html_to_markdown(
@@ -33,34 +62,65 @@ pub fn html_to_markdown(
 }
 
 pub fn extract_best_candidate(html: &str, url: &str) -> Result<ExtractedMarkdown> {
-    if let Ok(md) = extract_readability_markdown(html, url) {
-        if !md.trim().is_empty() {
-            return Ok(ExtractedMarkdown {
-                markdown: md,
-                strategy: "readability",
-            });
-        }
-    }
-
-    if let Some(md) = extract_metadata_markdown(html, url) {
+    let readable = extract_readability_markdown(html, url).unwrap_or_default();
+    let visible_words = word_count(&visible_text(&Html::parse_document(html)));
+    let enough_words = if visible_words < MIN_VISIBLE_WORDS_FOR_FALLBACK {
+        1
+    } else {
+        (visible_words as f64 * THIN_SHARE_OF_VISIBLE_WORDS) as usize
+    };
+    if word_count(&readable) >= enough_words {
         return Ok(ExtractedMarkdown {
-            markdown: md,
-            strategy: "metadata",
+            markdown: readable,
+            strategy: ExtractionStrategy::Readability,
         });
     }
 
-    // Last-resort body conversion
-    if let Ok(conv) = convert(html, None) {
-        let text = conv.content.unwrap_or_default();
-        if !text.trim().is_empty() {
-            return Ok(ExtractedMarkdown {
-                markdown: text,
-                strategy: "raw-convert",
-            });
-        }
+    // Readability missed most of the page, which happens on list, table and forum layouts.
+    let recovered = extract_trafilatura_markdown(html).unwrap_or_default();
+    if word_count(&recovered) > word_count(&readable) {
+        return Ok(ExtractedMarkdown {
+            markdown: recovered,
+            strategy: ExtractionStrategy::Trafilatura,
+        });
+    }
+    if !readable.is_empty() {
+        return Ok(ExtractedMarkdown {
+            markdown: readable,
+            strategy: ExtractionStrategy::Readability,
+        });
     }
 
-    Err(anyhow!("could not extract readable markdown for {url}"))
+    if let Some(markdown) = extract_metadata_markdown(html, url) {
+        return Ok(ExtractedMarkdown {
+            markdown,
+            strategy: ExtractionStrategy::Metadata,
+        });
+    }
+    let body = convert(html, None)
+        .ok()
+        .and_then(|conversion| conversion.content)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| anyhow!("could not extract readable markdown for {url}"))?;
+    Ok(ExtractedMarkdown {
+        markdown: body,
+        strategy: ExtractionStrategy::RawConvert,
+    })
+}
+
+fn word_count(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count()
+}
+
+fn extract_trafilatura_markdown(html: &str) -> Result<String> {
+    let options = trafilatura::Options::default()
+        .with_fallback(true)
+        .with_links(true);
+    let extracted = trafilatura::extract(html, &options)?;
+    let conversion = convert(&extracted.content_html, None)?;
+    Ok(conversion.content.unwrap_or_default().trim().to_string())
 }
 
 fn extract_readability_markdown(html: &str, url: &str) -> Result<String> {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::providers::search::SearchPage;
+use crate::providers::search::{SearchPage, SearchUsage};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmUsage {
@@ -54,6 +54,9 @@ pub struct UsageSnapshot {
     pub search_credit_total: Option<f64>,
     pub search_cost_total_usd: Option<f64>,
     pub search_cost_any_estimated: bool,
+    /// Provider URL-to-content calls. Their cost is part of the search totals above.
+    #[serde(default)]
+    pub content_usage_by_provider: BTreeMap<String, SearchUsageSnapshot>,
 }
 
 impl UsageSnapshot {
@@ -75,6 +78,37 @@ struct SearchTotals {
     any_estimated: bool,
 }
 
+impl SearchTotals {
+    fn add(&mut self, provider: &str, usage: &SearchUsage) {
+        self.provider = provider.to_string();
+        self.requests += 1;
+        self.requested_results += usage.requested_results;
+        self.returned_results += usage.returned_results;
+        if let Some(credits) = usage.reported_credits.or(usage.estimated_credits) {
+            self.credit_total += credits;
+            self.has_credit = true;
+            self.any_estimated |= usage.reported_credits.is_none();
+        }
+        if let Some(cost) = usage.reported_usd.or(usage.estimated_usd) {
+            self.cost_total_usd += cost;
+            self.has_cost = true;
+            self.any_estimated |= usage.reported_usd.is_none();
+        }
+    }
+
+    fn snapshot(&self) -> SearchUsageSnapshot {
+        SearchUsageSnapshot {
+            provider: self.provider.clone(),
+            requests: self.requests,
+            requested_results: self.requested_results,
+            returned_results: self.returned_results,
+            credit_total: self.has_credit.then_some(self.credit_total),
+            cost_total_usd: self.has_cost.then_some(self.cost_total_usd),
+            cost_estimated: self.any_estimated,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct TrackerInner {
     input_tokens: u64,
@@ -83,6 +117,7 @@ struct TrackerInner {
     per_model: BTreeMap<String, LlmUsage>,
     sources: BTreeMap<String, usize>,
     search: BTreeMap<String, SearchTotals>,
+    content: BTreeMap<String, SearchTotals>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -123,32 +158,21 @@ impl UsageTracker {
         if provider.is_empty() {
             return;
         }
-        let usage = &page.usage;
         let mut guard = self.inner.lock().expect("usage tracker lock poisoned");
-        let entry = guard
+        guard
             .search
             .entry(provider.clone())
-            .or_insert_with(|| SearchTotals {
-                provider,
-                ..Default::default()
-            });
-        entry.requests += 1;
-        entry.requested_results += usage.requested_results;
-        entry.returned_results += usage.returned_results;
-        if let Some(credits) = usage.reported_credits.or(usage.estimated_credits) {
-            entry.credit_total += credits;
-            entry.has_credit = true;
-            if usage.reported_credits.is_none() {
-                entry.any_estimated = true;
-            }
-        }
-        if let Some(cost) = usage.reported_usd.or(usage.estimated_usd) {
-            entry.cost_total_usd += cost;
-            entry.has_cost = true;
-            if usage.reported_usd.is_none() {
-                entry.any_estimated = true;
-            }
-        }
+            .or_default()
+            .add(&provider, &page.usage);
+    }
+
+    pub fn add_content_fetch(&self, provider: &str, usage: &SearchUsage) {
+        let mut guard = self.inner.lock().expect("usage tracker lock poisoned");
+        guard
+            .content
+            .entry(provider.to_string())
+            .or_default()
+            .add(provider, usage);
     }
 
     pub fn snapshot(&self) -> UsageSnapshot {
@@ -169,47 +193,13 @@ impl UsageTracker {
             })
             .collect();
 
-        let mut search_requests = 0;
-        let mut search_requested = 0;
-        let mut search_returned = 0;
-        let mut credit_sum = 0.0;
-        let mut has_any_credit = false;
-        let mut cost_sum = 0.0;
-        let mut has_any_cost = false;
-        let mut any_estimated = false;
-
-        let search_usage_by_provider = guard
-            .search
-            .iter()
-            .map(|(k, v)| {
-                search_requests += v.requests;
-                search_requested += v.requested_results;
-                search_returned += v.returned_results;
-                if v.has_credit {
-                    credit_sum += v.credit_total;
-                    has_any_credit = true;
-                }
-                if v.has_cost {
-                    cost_sum += v.cost_total_usd;
-                    has_any_cost = true;
-                }
-                if v.any_estimated {
-                    any_estimated = true;
-                }
-                (
-                    k.clone(),
-                    SearchUsageSnapshot {
-                        provider: v.provider.clone(),
-                        requests: v.requests,
-                        requested_results: v.requested_results,
-                        returned_results: v.returned_results,
-                        credit_total: v.has_credit.then_some(v.credit_total),
-                        cost_total_usd: v.has_cost.then_some(v.cost_total_usd),
-                        cost_estimated: v.any_estimated,
-                    },
-                )
-            })
-            .collect();
+        let billed = || guard.search.values().chain(guard.content.values());
+        let snapshots = |totals: &BTreeMap<String, SearchTotals>| {
+            totals
+                .iter()
+                .map(|(name, t)| (name.clone(), t.snapshot()))
+                .collect::<BTreeMap<_, _>>()
+        };
 
         UsageSnapshot {
             input_tokens: guard.input_tokens,
@@ -217,13 +207,18 @@ impl UsageTracker {
             requests: guard.requests,
             sources: guard.sources.clone(),
             per_model,
-            search_requests,
-            search_requested_results: search_requested,
-            search_returned_results: search_returned,
-            search_usage_by_provider,
-            search_credit_total: has_any_credit.then_some(credit_sum),
-            search_cost_total_usd: has_any_cost.then_some(cost_sum),
-            search_cost_any_estimated: any_estimated,
+            search_requests: guard.search.values().map(|t| t.requests).sum(),
+            search_requested_results: guard.search.values().map(|t| t.requested_results).sum(),
+            search_returned_results: guard.search.values().map(|t| t.returned_results).sum(),
+            search_usage_by_provider: snapshots(&guard.search),
+            search_credit_total: billed()
+                .any(|t| t.has_credit)
+                .then(|| billed().map(|t| t.credit_total).sum()),
+            search_cost_total_usd: billed()
+                .any(|t| t.has_cost)
+                .then(|| billed().map(|t| t.cost_total_usd).sum()),
+            search_cost_any_estimated: billed().any(|t| t.any_estimated),
+            content_usage_by_provider: snapshots(&guard.content),
         }
     }
 }

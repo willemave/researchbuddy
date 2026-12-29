@@ -2,8 +2,9 @@
 
 use std::collections::HashSet;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use anyhow::anyhow;
 use serde_json::Value;
 use tokio::process::Command;
 use tracing::debug;
@@ -11,7 +12,7 @@ use url::Url;
 
 use crate::config::Settings;
 use crate::providers::media::CustomContent;
-use crate::providers::search::{SearchHit, SearchPage, SearchUsage};
+use crate::providers::search::{SearchAttempt, SearchHit, SearchPage, SearchUsage};
 
 const REDDIT_DOMAINS: &[&str] = &["reddit.com", "www.reddit.com", "old.reddit.com"];
 const REDDIT_CLI_TIMEOUT_SECS: u64 = 25;
@@ -47,7 +48,7 @@ pub async fn search_reddit_pages(
     per_query_limit: usize,
     client: &reqwest::Client,
     settings: &Settings,
-) -> Vec<SearchPage> {
+) -> Vec<SearchAttempt> {
     if !settings.reddit_search_enabled || queries.is_empty() || per_query_limit == 0 {
         return Vec::new();
     }
@@ -78,8 +79,9 @@ pub async fn search_reddit_pages(
     };
     let cli_bin = which::which("reddit-cli").ok();
 
-    let mut pages = Vec::new();
+    let mut attempts = Vec::new();
     for (query, sub) in cleaned_queries {
+        let started = Instant::now();
         let mut page = None;
         if let Some(ref token) = oauth_token {
             page = search_via_oauth(client, token, &query, sub.as_deref(), limit, settings).await;
@@ -89,13 +91,14 @@ pub async fn search_reddit_pages(
                 page = search_via_cli(bin, &query, sub.as_deref(), limit).await;
             }
         }
-        if let Some(p) = page {
-            if !p.hits.is_empty() {
-                pages.push(p);
-            }
-        }
+        attempts.push(SearchAttempt {
+            provider: "reddit",
+            result: page.ok_or_else(|| anyhow!("Reddit OAuth and reddit-cli searches failed")),
+            query,
+            latency_ms: started.elapsed().as_millis() as u64,
+        });
     }
-    pages
+    attempts
 }
 
 pub async fn fetch_reddit_content(

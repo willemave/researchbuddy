@@ -47,6 +47,8 @@ pub enum SearchProviderName {
 }
 
 impl SearchProviderName {
+    pub const ALL: [Self; 3] = [Self::Exa, Self::Tavily, Self::Firecrawl];
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Exa => "exa",
@@ -56,12 +58,10 @@ impl SearchProviderName {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "exa" => Some(Self::Exa),
-            "tavily" => Some(Self::Tavily),
-            "firecrawl" => Some(Self::Firecrawl),
-            _ => None,
-        }
+        let name = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|p| p.as_str().eq_ignore_ascii_case(name))
     }
 
     pub fn env_key_name(&self) -> &'static str {

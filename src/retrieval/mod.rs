@@ -29,6 +29,9 @@ pub struct Discovery {
     pub provider: String,
     pub query: String,
     pub rank: usize,
+    /// Lane that ran the query. Absent in runs stored before lanes were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -151,6 +154,7 @@ pub fn reconcile(pages: &[SearchPage], seen: &HashSet<String>, limit: usize) -> 
                 provider: page.provider.clone(),
                 query: page.query.clone(),
                 rank,
+                lane: None,
             });
         }
     }

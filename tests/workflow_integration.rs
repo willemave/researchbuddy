@@ -18,12 +18,12 @@ use researchbuddy::constants::FOLLOWUP_MEMORY_FILENAME;
 use researchbuddy::domain::{LlmUsage, ResearchMode, ReviewRunRequest, RunStatus};
 use researchbuddy::llm::{LlmRequest, LlmResponse, LlmRunner};
 use researchbuddy::pipeline::{
-    answer_followup_question, load_followup_memory, run_review, NoopReporter, ReviewDeps,
-    SearchLimiter,
+    answer_followup_question, load_followup_memory, run_review, SearchLimiter,
 };
-use researchbuddy::providers::browser::{build_http_client, BrowserFetcher};
-use researchbuddy::providers::search::{SearchBackend, SearchProvider};
 use researchbuddy::storage::Storage;
+
+mod support;
+use support::{offline_deps, offline_settings};
 
 struct MockLlmRunner {
     prompts_seen: Mutex<Vec<String>>,
@@ -130,16 +130,6 @@ impl LlmRunner for MockLlmRunner {
     }
 }
 
-struct NoopBrowser;
-
-#[async_trait]
-impl BrowserFetcher for NoopBrowser {
-    async fn fetch_html(&self, _url: &str, _timeout_ms: u64, _headful: bool) -> Result<String> {
-        anyhow::bail!("browser disabled in unit test")
-    }
-    async fn close(&self) {}
-}
-
 #[test]
 fn cli_help_list_doctor_and_skills_dry_run_work() {
     let tmp = tempfile::tempdir().unwrap();
@@ -195,22 +185,10 @@ fn cli_help_list_doctor_and_skills_dry_run_work() {
 #[tokio::test]
 async fn full_review_workflow_and_followup_work_end_to_end() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut env_map = HashMap::new();
-    env_map.insert(
-        "RESEARCHBUDDY_HOME".into(),
-        tmp.path().to_string_lossy().to_string(),
-    );
-    env_map.insert("EXA_API_KEY".into(), "test-key".into());
-    env_map.insert("YOUTUBE_MAX_VIDEOS".into(), "0".into());
-    env_map.insert("PODCAST_MAX_EPISODES".into(), "0".into());
-    env_map.insert("REDDIT_SEARCH_ENABLED".into(), "false".into());
-    env_map.insert("HN_SEARCH_ENABLED".into(), "false".into());
-    env_map.insert("REFINEMENT_ROUNDS".into(), "1".into());
-    let settings = Settings::from_env_map(&env_map);
+    let settings = offline_settings(tmp.path(), &[("REFINEMENT_ROUNDS", "1")]);
 
     let storage = Storage::new(settings.database_path.clone());
     let llm = Arc::new(MockLlmRunner::new());
-    let http_client = build_http_client().unwrap();
 
     // Mount real loopback HTTP servers for both Exa search and a static HTML target page
     // so this test exercises the entire search -> reconcile -> crawl -> extract -> refine -> synthesize -> followup flow offline.
@@ -251,29 +229,7 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
         .mount(&exa_server)
         .await;
 
-    let search_provider = Arc::new(
-        SearchProvider::new(
-            http_client.clone(),
-            SearchBackend::Exa {
-                search_type: "auto".into(),
-                user_location: "US".into(),
-                highlight_characters: None,
-            },
-            "test-key".into(),
-        )
-        .with_endpoint(exa_server.uri()),
-    );
-
-    let deps = ReviewDeps {
-        settings: settings.clone(),
-        storage: storage.clone(),
-        llm: llm.clone(),
-        search_provider,
-        search_limiter: Arc::new(SearchLimiter::default()),
-        http_client,
-        browser: Arc::new(NoopBrowser),
-        reporter: Arc::new(NoopReporter),
-    };
+    let deps = offline_deps(&settings, llm.clone(), &exa_server);
 
     // Exercise full pipeline through lane planning, synthesis, DB status, and follow-up persistence.
     let request = ReviewRunRequest {
@@ -362,21 +318,10 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
 #[tokio::test]
 async fn all_search_401_fails_run_and_withholds_synthesis() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut env_map = HashMap::new();
-    env_map.insert(
-        "RESEARCHBUDDY_HOME".into(),
-        tmp.path().to_string_lossy().to_string(),
-    );
-    env_map.insert("EXA_API_KEY".into(), "bad-key".into());
-    env_map.insert("YOUTUBE_MAX_VIDEOS".into(), "0".into());
-    env_map.insert("PODCAST_MAX_EPISODES".into(), "0".into());
-    env_map.insert("REDDIT_SEARCH_ENABLED".into(), "false".into());
-    env_map.insert("HN_SEARCH_ENABLED".into(), "false".into());
-    let settings = Settings::from_env_map(&env_map);
+    let settings = offline_settings(tmp.path(), &[]);
 
     let storage = Storage::new(settings.database_path.clone());
     let llm = Arc::new(MockLlmRunner::new());
-    let http_client = build_http_client().unwrap();
 
     let exa_server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -384,29 +329,7 @@ async fn all_search_401_fails_run_and_withholds_synthesis() {
         .mount(&exa_server)
         .await;
 
-    let search_provider = Arc::new(
-        SearchProvider::new(
-            http_client.clone(),
-            SearchBackend::Exa {
-                search_type: "auto".into(),
-                user_location: "US".into(),
-                highlight_characters: None,
-            },
-            "bad-key".into(),
-        )
-        .with_endpoint(exa_server.uri()),
-    );
-
-    let deps = ReviewDeps {
-        settings: settings.clone(),
-        storage: storage.clone(),
-        llm,
-        search_provider,
-        search_limiter: Arc::new(SearchLimiter::default()),
-        http_client,
-        browser: Arc::new(NoopBrowser),
-        reporter: Arc::new(NoopReporter),
-    };
+    let deps = offline_deps(&settings, llm.clone(), &exa_server);
 
     let request = ReviewRunRequest {
         prompt: "best quiet dishwasher for apartment review".into(),
@@ -467,10 +390,13 @@ fn config_loads_openclaw_secretref_and_hermes_env_in_priority_order() {
 
     let settings = Settings::from_env_map(&env);
     assert_eq!(
-        settings.effective_search_provider(),
+        settings.effective_search_provider().unwrap(),
         SearchProviderName::Exa
     );
-    assert_eq!(settings.search_provider_api_key(None), "exa-secret-123");
+    assert_eq!(
+        settings.search_provider_api_key(SearchProviderName::Exa),
+        "exa-secret-123"
+    );
     assert_eq!(settings.exa_search_type, "lite");
 }
 
@@ -758,4 +684,26 @@ fn start_requires_explicit_domain_flag() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("--domain"));
+}
+
+#[test]
+fn unknown_search_provider_stops_a_run_but_not_list_or_doctor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let researchbuddy = |args: &[&str]| {
+        assert_cmd::Command::cargo_bin("researchbuddy")
+            .unwrap()
+            .env("RESEARCHBUDDY_HOME", tmp.path())
+            .env("HOME", tmp.path())
+            .env("SEARCH_PROVIDER", "exaa")
+            .args(args)
+            .assert()
+    };
+    researchbuddy(&["start", "best quiet dishwasher", "--domain", "product"])
+        .failure()
+        .stderr(
+            predicates::str::contains("unknown SEARCH_PROVIDER \"exaa\"")
+                .and(predicates::str::contains("exa, tavily, firecrawl")),
+        );
+    researchbuddy(&["list"]).success();
+    researchbuddy(&["doctor"]).stdout(predicates::str::contains("unknown SEARCH_PROVIDER"));
 }

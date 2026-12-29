@@ -433,6 +433,8 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
         args.prompt_file.as_deref(),
         "prompt",
     )?;
+    // Report a bad SEARCH_PROVIDER here, not later in a background worker log.
+    settings.effective_search_provider()?;
     storage.init_db()?;
 
     let mut request = build_run_request(&prompt, &args, settings);

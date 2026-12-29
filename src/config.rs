@@ -4,10 +4,20 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::constants::{default_data_dir, expand_tilde, APP_NAME, APP_VERSION};
 use crate::domain::SearchProviderName;
+
+/// What `SEARCH_PROVIDER` says. A typo is kept so commands that search can report it,
+/// while `status`, `list` and `doctor` still work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchProviderSetting {
+    Unset,
+    Explicit(SearchProviderName),
+    Unknown(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -19,8 +29,7 @@ pub struct Settings {
     pub storage_path: PathBuf,
 
     // Search providers & retrieval
-    pub search_provider: SearchProviderName,
-    pub search_provider_explicit: bool,
+    pub search_provider: SearchProviderSetting,
     pub search_num_results: usize,
     pub search_min_results_per_query: usize,
     pub search_query_budget: usize,
@@ -147,8 +156,13 @@ impl Settings {
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(|| data_dir.join("storage"));
 
-        let explicit_provider =
-            get_str(env, "SEARCH_PROVIDER").and_then(|s| SearchProviderName::parse(&s));
+        let search_provider = match get_str(env, "SEARCH_PROVIDER") {
+            None => SearchProviderSetting::Unset,
+            Some(raw) => match SearchProviderName::parse(&raw) {
+                Some(name) => SearchProviderSetting::Explicit(name),
+                None => SearchProviderSetting::Unknown(raw),
+            },
+        };
 
         let exa_api_key = get_str(env, "EXA_API_KEY").unwrap_or_default();
         let tavily_api_key = get_str(env, "TAVILY_API_KEY").unwrap_or_default();
@@ -164,8 +178,7 @@ impl Settings {
             database_path,
             storage_path,
 
-            search_provider: explicit_provider.unwrap_or(SearchProviderName::Exa),
-            search_provider_explicit: explicit_provider.is_some(),
+            search_provider,
             search_num_results: get_usize(env, "SEARCH_NUM_RESULTS", 10, 1, 100),
             search_min_results_per_query: get_usize(
                 env,
@@ -367,16 +380,21 @@ impl Settings {
         None
     }
 
-    pub fn effective_search_provider(&self) -> SearchProviderName {
-        if self.search_provider_explicit {
-            return self.search_provider;
+    pub fn effective_search_provider(&self) -> Result<SearchProviderName> {
+        match &self.search_provider {
+            SearchProviderSetting::Explicit(name) => Ok(*name),
+            SearchProviderSetting::Unset => Ok(self
+                .detect_search_provider_from_keys()
+                .unwrap_or(SearchProviderName::Exa)),
+            SearchProviderSetting::Unknown(raw) => bail!(
+                "unknown SEARCH_PROVIDER {raw:?}; expected one of: {}",
+                SearchProviderName::ALL.map(|p| p.as_str()).join(", ")
+            ),
         }
-        self.detect_search_provider_from_keys()
-            .unwrap_or(self.search_provider)
     }
 
-    pub fn search_provider_api_key(&self, provider: Option<SearchProviderName>) -> &str {
-        match provider.unwrap_or_else(|| self.effective_search_provider()) {
+    pub fn search_provider_api_key(&self, provider: SearchProviderName) -> &str {
+        match provider {
             SearchProviderName::Exa => self.exa_api_key.trim(),
             SearchProviderName::Tavily => self.tavily_api_key.trim(),
             SearchProviderName::Firecrawl => self.firecrawl_api_key.trim(),

@@ -1,16 +1,16 @@
 //! Hacker News search and discussion ingestion via the free Algolia HN API.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use anyhow::Result;
 use scraper::Html;
 use serde_json::Value;
-use tracing::debug;
 use url::Url;
 
 use crate::config::Settings;
 use crate::providers::media::CustomContent;
-use crate::providers::search::{SearchHit, SearchPage, SearchUsage};
+use crate::providers::search::{SearchAttempt, SearchHit, SearchPage, SearchUsage};
 
 const HN_SEARCH_ENDPOINT: &str = "https://hn.algolia.com/api/v1/search";
 const HN_ITEM_ENDPOINT: &str = "https://hn.algolia.com/api/v1/items";
@@ -45,7 +45,7 @@ pub async fn search_hn_pages(
     per_query_limit: usize,
     client: &reqwest::Client,
     settings: &Settings,
-) -> Vec<SearchPage> {
+) -> Vec<SearchAttempt> {
     if !settings.hn_search_enabled || queries.is_empty() || per_query_limit == 0 {
         return Vec::new();
     }
@@ -61,41 +61,35 @@ pub async fn search_hn_pages(
         }
     }
 
-    let mut pages = Vec::new();
+    let mut attempts = Vec::new();
     for query in cleaned {
-        let Ok(mut url) = Url::parse(HN_SEARCH_ENDPOINT) else {
-            continue;
-        };
-        {
-            let mut pairs = url.query_pairs_mut();
-            pairs.append_pair("query", &query);
-            pairs.append_pair("tags", "story");
-            pairs.append_pair("hitsPerPage", &limit.to_string());
-        }
-        let resp = match client
-            .get(url.as_str())
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                debug!("HN Algolia search failed with HTTP {}", r.status());
-                continue;
-            }
-            Err(err) => {
-                debug!("HN Algolia search error: {err}");
-                continue;
-            }
-        };
-        if let Ok(payload) = resp.json::<Value>().await {
-            let page = parse_hn_search_json(&query, &payload, limit);
-            if !page.hits.is_empty() {
-                pages.push(page);
-            }
-        }
+        let started = Instant::now();
+        let result = search_hn(&query, limit, client).await;
+        attempts.push(SearchAttempt {
+            provider: "hackernews",
+            query,
+            result,
+            latency_ms: started.elapsed().as_millis() as u64,
+        });
     }
-    pages
+    attempts
+}
+
+async fn search_hn(query: &str, limit: usize, client: &reqwest::Client) -> Result<SearchPage> {
+    let mut url = Url::parse(HN_SEARCH_ENDPOINT)?;
+    url.query_pairs_mut()
+        .append_pair("query", query)
+        .append_pair("tags", "story")
+        .append_pair("hitsPerPage", &limit.to_string());
+    let payload: Value = client
+        .get(url)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    Ok(parse_hn_search_json(query, &payload, limit))
 }
 
 /// Fetch a Hacker News story and its top nested discussion comments via Algolia HN items API.

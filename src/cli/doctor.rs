@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::config::Settings;
+use crate::config::{SearchProviderSetting, Settings};
 use crate::domain::{RunStatus, SearchProviderName};
 use crate::llm::{detect_local_agent_harness, local_agent_env};
 use crate::storage::Storage;
@@ -48,14 +48,22 @@ pub fn run_setup_repairs(settings: &Settings, storage: &Storage) -> (Vec<DoctorC
     let mut actions = Vec::new();
 
     let provider = settings.effective_search_provider();
-    let key = settings.search_provider_api_key(Some(provider));
-    if key.is_empty() {
+    let missing_key = provider
+        .as_ref()
+        .is_ok_and(|p| settings.search_provider_api_key(*p).is_empty());
+    if let Err(err) = &provider {
+        actions.push(DoctorCheck {
+            name: "search config".into(),
+            ok: false,
+            detail: err.to_string(),
+        });
+    } else if missing_key {
         actions.push(DoctorCheck {
             name: "search config".into(),
             ok: false,
             detail: "no configured provider key available (set ~/.researchbuddy/.env, process env, ~/.hermes/.env, ~/.openclaw/.env, or ~/.openclaw/openclaw.json)".into(),
         });
-    } else {
+    } else if let Ok(provider) = provider {
         actions.push(DoctorCheck {
             name: "search config".into(),
             ok: true,
@@ -149,12 +157,21 @@ pub fn pid_is_running(pid: u32) -> bool {
 
 fn check_search_provider(settings: &Settings) -> DoctorCheck {
     let detected = settings.detect_search_provider_from_keys();
-    let provider = settings.effective_search_provider();
+    let provider = match settings.effective_search_provider() {
+        Ok(provider) => provider,
+        Err(err) => {
+            return DoctorCheck {
+                name: "search provider".into(),
+                ok: false,
+                detail: err.to_string(),
+            }
+        }
+    };
     let key_name = provider.env_key_name();
-    let value = settings.search_provider_api_key(Some(provider));
+    let value = settings.search_provider_api_key(provider);
 
     if !value.is_empty() {
-        let detail = if settings.search_provider_explicit {
+        let detail = if settings.search_provider == SearchProviderSetting::Explicit(provider) {
             format!("{key_name} set (explicit provider)")
         } else if detected == Some(provider) {
             format!("{key_name} set (auto-selected provider)")

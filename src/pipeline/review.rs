@@ -1,9 +1,7 @@
 //! Concurrent multi-lane review workflow orchestration.
 
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +9,7 @@ use anyhow::{bail, Result};
 use chrono::Utc;
 use futures_util::future::join_all;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::config::Settings;
@@ -20,87 +18,41 @@ use crate::constants::{
 };
 use crate::domain::{
     FollowupMemory, LaneResult, LaneSpec, PodcastTranscript, ResearchMode, ReviewRunRequest,
-    ReviewRunResult, ReviewRunStats, RunPaths, RunRecord, RunStatus, SearchQuery, SourceCard,
-    UrlRecord, UrlStatus, UrlTask, UsageSnapshot, UsageTracker, YouTubeTranscript,
+    ReviewRunResult, ReviewRunStats, RunPaths, RunRecord, RunStatus, SourceCard, UrlTask,
+    UsageSnapshot, UsageTracker, YouTubeTranscript,
 };
 use crate::llm::{
     build_lane_synthesis_prompt, build_transcript_summary_prompt, LlmRequest, LlmRunner, ModelTier,
 };
+use crate::pipeline::lane::{lane_targets_hn, lane_targets_reddit, run_lane, LaneJob};
 use crate::pipeline::planning::plan_lanes;
-use crate::pipeline::refinement::refine_lane_queries;
 use crate::pipeline::reporter::RunReporter;
+use crate::pipeline::search_state::{
+    search_result_request_size, web_search, SharedSearchState, WebSearch,
+};
 use crate::pipeline::synthesis::{
     pack_source_cards, run_hierarchical_synthesis, LaneContextPacket,
 };
-use crate::providers::browser::{
-    build_http_client, fetch_static_html, should_retry_with_browser, BrowserFetcher,
-    LazyChromiumFetcher,
-};
+use crate::pipeline::telemetry::TelemetryLog;
+use crate::providers::browser::{build_http_client, BrowserFetcher, LazyChromiumFetcher};
 use crate::providers::media::{
-    fetch_custom_content,
-    hackernews::search_hn_pages,
     podcast::{select_podcast_episodes, transcribe_podcast_episodes_with_timeout},
-    reddit::{reddit_search_available, search_reddit_pages},
     youtube::transcribe_youtube_videos_with_timeout,
 };
-use crate::providers::search::{SearchPage, SearchProvider};
-use crate::retrieval::{canonical_url, expand_queries, reconcile, Discovery};
-use crate::storage::{build_run_paths, find_url_artifact, slugify, url_to_filename, Storage};
-use crate::text::{
-    build_source_card, clip_chars, html_to_markdown, resolve_research_profile, shape_query,
-    ResearchProfile,
-};
+use crate::providers::search::SearchProvider;
+use crate::storage::{build_run_paths, find_url_artifact, Storage};
+use crate::text::{build_source_card, clip_chars, resolve_research_profile, ResearchProfile};
 
-const THIN_MARKDOWN_THRESHOLD_CHARS: usize = 300;
-
-#[derive(Default)]
-struct SharedSearchState {
-    seen_urls: Mutex<HashSet<String>>,
-    discoveries_by_url: Mutex<HashMap<String, Vec<Discovery>>>,
-    search_errors: Mutex<Vec<String>>,
-    search_successes: AtomicUsize,
-}
-
-impl SharedSearchState {
-    fn record_error(&self, err: String) {
-        self.search_errors
-            .lock()
-            .expect("search_errors lock poisoned")
-            .push(err);
-    }
-
-    fn record_success(&self) {
-        self.search_successes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn record_discoveries(&self, pages: &[SearchPage]) {
-        let all_ranked = reconcile(pages, &HashSet::new(), usize::MAX);
-        let mut ledger = self
-            .discoveries_by_url
-            .lock()
-            .expect("discoveries_by_url lock poisoned");
-        for ranked in all_ranked {
-            let entry = ledger.entry(ranked.canonical_url).or_default();
-            for disc in ranked.discoveries {
-                let already_present = entry
-                    .iter()
-                    .any(|d| d.provider == disc.provider && d.query == disc.query);
-                if !already_present {
-                    entry.push(disc);
-                }
-            }
-        }
-    }
-
-    fn discoveries_for(&self, url: &str) -> Vec<Discovery> {
-        let key = canonical_url(url).unwrap_or_else(|| url.to_string());
-        self.discoveries_by_url
-            .lock()
-            .expect("discoveries_by_url lock poisoned")
-            .get(&key)
-            .cloned()
-            .unwrap_or_default()
-    }
+/// Everything one run shares across its lanes, page reads and searches.
+pub(crate) struct RunCtx<'a> {
+    pub(crate) run_id: &'a str,
+    pub(crate) request: &'a ReviewRunRequest,
+    pub(crate) run_paths: &'a RunPaths,
+    pub(crate) profile: &'a ResearchProfile,
+    pub(crate) deps: &'a ReviewDeps,
+    pub(crate) usage: &'a UsageTracker,
+    pub(crate) searches: SharedSearchState,
+    pub(crate) telemetry: TelemetryLog,
 }
 
 pub struct ReviewDeps {
@@ -286,6 +238,17 @@ async fn execute_review_pipeline(
     profile: &ResearchProfile,
     usage_tracker: &UsageTracker,
 ) -> Result<String> {
+    let ctx = RunCtx {
+        run_id,
+        request,
+        run_paths,
+        profile,
+        deps,
+        usage: usage_tracker,
+        searches: SharedSearchState::default(),
+        telemetry: TelemetryLog::create(&run_paths.run)?,
+    };
+
     // Run media collection (YouTube + Podcasts) in parallel with lane planning to minimize wall time.
     let yt_limit = deps
         .settings
@@ -306,14 +269,7 @@ async fn execute_review_pipeline(
             deps.llm.clone(),
             usage_tracker,
         ),
-        collect_podcast_transcripts(
-            &request.prompt,
-            run_paths,
-            pod_limit,
-            profile,
-            deps,
-            usage_tracker,
-        ),
+        collect_podcast_transcripts(&ctx, pod_limit),
         plan_lanes(
             &request.prompt,
             profile,
@@ -353,29 +309,21 @@ async fn execute_review_pipeline(
         .iter()
         .any(|l| lane_targets_reddit(l, &l.seed_queries));
     let any_lane_targets_hn = lanes.iter().any(|l| lane_targets_hn(l, &l.seed_queries));
-    let shared_state = Arc::new(SharedSearchState::default());
     let lane_futs =
         lanes
             .into_iter()
             .zip(search_budgets)
             .enumerate()
             .map(|(idx, (lane, search_budget))| {
-                let reddit_fallback =
-                    profile.use_reddit_search && !any_lane_targets_reddit && idx == 0;
-                let hn_fallback = profile.use_hn_search && !any_lane_targets_hn && idx == 0;
-                run_lane(
-                    run_id,
+                let job = LaneJob {
                     lane,
                     search_budget,
-                    reddit_fallback,
-                    hn_fallback,
-                    shared_state.clone(),
-                    request,
-                    run_paths,
-                    profile,
-                    deps,
-                    usage_tracker,
-                )
+                    reddit_fallback: profile.use_reddit_search
+                        && !any_lane_targets_reddit
+                        && idx == 0,
+                    hn_fallback: profile.use_hn_search && !any_lane_targets_hn && idx == 0,
+                };
+                run_lane(&ctx, job)
             });
     let lane_results = join_all(lane_futs).await;
 
@@ -388,7 +336,7 @@ async fn execute_review_pipeline(
         &podcast_transcripts,
         profile,
         &deps.settings,
-        Some(&shared_state),
+        Some(&ctx.searches),
     );
     let raw_fallback = if lane_packets.is_empty() {
         build_raw_synthesis_context(
@@ -402,20 +350,8 @@ async fn execute_review_pipeline(
     };
 
     if lane_packets.is_empty() && raw_fallback.trim().is_empty() {
-        let errors = shared_state
-            .search_errors
-            .lock()
-            .expect("search_errors lock poisoned");
-        let successes = shared_state.search_successes.load(Ordering::Relaxed);
-        if successes == 0 && !errors.is_empty() {
-            let sample = errors
-                .first()
-                .map(String::as_str)
-                .unwrap_or("unknown error");
-            bail!(
-                "all {} search request(s) failed ({sample}); withholding unsupported synthesis",
-                errors.len()
-            );
+        if let Some(sample) = ctx.searches.total_failure() {
+            bail!("{sample}; withholding unsupported synthesis");
         }
         bail!("no evidence could be retrieved from search or media sources; withholding unsupported synthesis");
     }
@@ -448,614 +384,6 @@ async fn execute_review_pipeline(
     )?;
 
     Ok(synthesis_markdown)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_lane(
-    run_id: &str,
-    lane: LaneSpec,
-    search_query_budget: usize,
-    reddit_fallback: bool,
-    hn_fallback: bool,
-    shared_state: Arc<SharedSearchState>,
-    request: &ReviewRunRequest,
-    run_paths: &RunPaths,
-    profile: &ResearchProfile,
-    deps: &ReviewDeps,
-    usage_tracker: &UsageTracker,
-) -> LaneResult {
-    let budget = lane.url_budget.unwrap_or(0);
-    if budget == 0 {
-        return LaneResult {
-            lane_name: lane.name,
-            goal: lane.goal,
-            url_tasks: Vec::new(),
-        };
-    }
-
-    let lane_slug = slugify(&lane.name);
-    let seed_budget = seed_budget_for(budget, deps.settings.seed_query_budget_ratio);
-    let mut remaining_search_queries =
-        search_query_budget.min(deps.settings.search_query_budget_per_lane);
-    let initial_query_count =
-        remaining_search_queries.min(deps.settings.initial_search_queries_per_lane);
-
-    let seed_queries: Vec<SearchQuery> = lane
-        .seed_queries
-        .iter()
-        .take(initial_query_count)
-        .cloned()
-        .collect();
-
-    let (initial_tasks, queries_used) = collect_urls_for_queries(
-        &lane,
-        &seed_queries,
-        seed_budget,
-        &shared_state,
-        profile,
-        deps,
-        usage_tracker,
-        true,
-        reddit_fallback,
-        hn_fallback,
-    )
-    .await;
-    remaining_search_queries = remaining_search_queries.saturating_sub(queries_used);
-    info!(
-        "Lane {} seed search collected {} urls ({} queries)",
-        lane.name,
-        initial_tasks.len(),
-        queries_used
-    );
-    deps.reporter.on_urls_discovered(initial_tasks.len());
-    store_url_records(&deps.storage, run_id, &initial_tasks);
-
-    let mut all_tasks = initial_tasks.clone();
-    let initial_fb_size = initial_feedback_size(seed_budget, initial_tasks.len());
-    let first_batch = initial_tasks[..initial_fb_size].to_vec();
-    let mut remaining_tasks = initial_tasks[initial_fb_size..].to_vec();
-
-    crawl_tasks(
-        run_id,
-        &first_batch,
-        run_paths,
-        request,
-        deps,
-        usage_tracker,
-    )
-    .await;
-
-    let mut evidence_tasks = first_batch;
-    let targets = refinement_targets(budget);
-    for (round_idx, target) in targets
-        .into_iter()
-        .take(deps.settings.refinement_rounds)
-        .enumerate()
-    {
-        if remaining_search_queries == 0 {
-            break;
-        }
-        let budget_remaining = budget.saturating_sub(all_tasks.len());
-        if budget_remaining == 0 || evidence_tasks.is_empty() {
-            break;
-        }
-        let evidence = build_evidence_snippets(&evidence_tasks, &run_paths.markdown);
-        if evidence.trim().is_empty() {
-            break;
-        }
-
-        let refinement = match refine_lane_queries(
-            &request.prompt,
-            &lane.name,
-            &lane.goal,
-            &evidence,
-            profile,
-            &deps.settings,
-            deps.llm.as_ref(),
-            Some(usage_tracker),
-            request.sub_agent_model.as_deref(),
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(err) => {
-                warn!(
-                    "Lane {} refinement round {} failed: {err}",
-                    lane.name,
-                    round_idx + 1
-                );
-                break;
-            }
-        };
-
-        let ref_queries: Vec<SearchQuery> = refinement
-            .queries
-            .into_iter()
-            .take(remaining_search_queries)
-            .collect();
-        if ref_queries.is_empty() {
-            break;
-        }
-
-        // Focused rewrites for specific evidence gaps (don't append broad discovery suffix).
-        let (new_tasks, used) = collect_urls_for_queries(
-            &lane,
-            &ref_queries,
-            budget_remaining,
-            &shared_state,
-            profile,
-            deps,
-            usage_tracker,
-            false,
-            false,
-            false,
-        )
-        .await;
-        remaining_search_queries = remaining_search_queries.saturating_sub(used);
-
-        if new_tasks.is_empty() {
-            continue;
-        }
-        store_url_records(&deps.storage, run_id, &new_tasks);
-        all_tasks.extend(new_tasks.iter().cloned());
-        remaining_tasks.extend(new_tasks.iter().cloned());
-        deps.reporter.on_urls_discovered(new_tasks.len());
-
-        let fb_size = initial_feedback_size(target, new_tasks.len())
-            .min(new_tasks.len())
-            .max(1);
-        let fb_batch = new_tasks[..fb_size].to_vec();
-        crawl_tasks(run_id, &fb_batch, run_paths, request, deps, usage_tracker).await;
-
-        let fb_urls: HashSet<String> = fb_batch.iter().map(|t| t.url.clone()).collect();
-        remaining_tasks.retain(|t| !fb_urls.contains(&t.url));
-        evidence_tasks.extend(fb_batch);
-        if evidence_tasks.len() > target {
-            let start = evidence_tasks.len() - target;
-            evidence_tasks = evidence_tasks.split_off(start);
-        }
-    }
-
-    crawl_tasks(
-        run_id,
-        &remaining_tasks,
-        run_paths,
-        request,
-        deps,
-        usage_tracker,
-    )
-    .await;
-
-    let lane_md = build_lane_markdown(&lane, &all_tasks, &run_paths.markdown);
-    let _ = fs::write(run_paths.lanes.join(format!("{lane_slug}.md")), lane_md);
-    deps.reporter.on_lane_done(&lane.name);
-
-    LaneResult {
-        lane_name: lane.name,
-        goal: lane.goal,
-        url_tasks: all_tasks,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn collect_urls_for_queries(
-    lane: &LaneSpec,
-    queries: &[SearchQuery],
-    budget: usize,
-    shared_state: &SharedSearchState,
-    profile: &ResearchProfile,
-    deps: &ReviewDeps,
-    usage_tracker: &UsageTracker,
-    apply_broad_shaping: bool,
-    reddit_fallback: bool,
-    hn_fallback: bool,
-) -> (Vec<UrlTask>, usize) {
-    if budget == 0 || queries.is_empty() {
-        return (Vec::new(), 0);
-    }
-
-    // Keep the first seed query focused/unshaped for primary-source precision, and apply
-    // the profile discovery suffix to subsequent seed queries for publisher breadth.
-    // On refinement rounds (apply_broad_shaping = false), keep all gap queries focused.
-    let raw_queries: Vec<String> = queries
-        .iter()
-        .enumerate()
-        .map(|(idx, q)| {
-            if apply_broad_shaping && idx > 0 && deps.settings.query_shaping_enabled {
-                let suffix = if !profile.query_suffix.is_empty() {
-                    profile.query_suffix
-                } else {
-                    deps.settings.query_shaping_suffix.as_str()
-                };
-                shape_query(&q.query, suffix, true).query
-            } else {
-                q.query.trim().to_string()
-            }
-        })
-        .collect();
-
-    let expanded = if let Some((first, rest)) = raw_queries.split_first() {
-        expand_queries(first, rest, queries.len())
-    } else {
-        Vec::new()
-    };
-    if expanded.is_empty() {
-        return (Vec::new(), 0);
-    }
-
-    // Cost-efficient per-query result count: defaults to 10 (Exa's $0.007 flat tier).
-    let per_query_results = search_result_request_size(budget, &deps.settings);
-
-    // Run native Reddit search in parallel whenever this lane targets Reddit (or on the
-    // first lane's seed pass for Reddit-relevant domains), since Exa does not index reddit.com.
-    let reddit_queries: Vec<String> = if reddit_search_available(&deps.settings) {
-        if lane_targets_reddit(lane, queries) {
-            queries
-                .iter()
-                .take(3)
-                .map(|q| q.query.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else if reddit_fallback && apply_broad_shaping {
-            queries
-                .iter()
-                .take(1)
-                .map(|q| q.query.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-
-    // Run free Algolia Hacker News search in parallel for `tech` or HN-targeted lanes.
-    let hn_queries: Vec<String> = if deps.settings.hn_search_enabled {
-        if lane_targets_hn(lane, queries) {
-            queries
-                .iter()
-                .take(3)
-                .map(|q| q.query.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else if hn_fallback && apply_broad_shaping {
-            queries
-                .iter()
-                .take(2)
-                .map(|q| q.query.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-
-    // Execute queries concurrently under the shared search concurrency + QPS limiter while
-    // preserving planner order so `retrieval::reconcile` tie-breaking is deterministic.
-    let futs = expanded.iter().enumerate().map(|(idx, q)| {
-        let provider = deps.search_provider.clone();
-        let limiter = deps.search_limiter.clone();
-        let query_str = q.clone();
-        let category = exa_category_for_query(profile, idx, apply_broad_shaping);
-        async move {
-            let _permit = limiter.acquire().await;
-            debug!(
-                "Search ({}, category={:?}): {}",
-                lane.name, category, query_str
-            );
-            provider
-                .search_with_category(&query_str, per_query_results, category)
-                .await
-        }
-    });
-    let reddit_limit = deps.settings.reddit_post_limit.clamp(5, 10);
-    let (responses, reddit_pages, hn_pages) = tokio::join!(
-        join_all(futs),
-        search_reddit_pages(
-            &reddit_queries,
-            reddit_limit,
-            &deps.http_client,
-            &deps.settings
-        ),
-        search_hn_pages(&hn_queries, 8, &deps.http_client, &deps.settings)
-    );
-
-    let mut pages: Vec<SearchPage> =
-        Vec::with_capacity(responses.len() + reddit_pages.len() + hn_pages.len());
-    for res in responses {
-        match res {
-            Ok(page) => {
-                shared_state.record_success();
-                usage_tracker.add_search(&page);
-                pages.push(page);
-            }
-            Err(err) => {
-                warn!("Search query failed in lane {}: {err}", lane.name);
-                shared_state.record_error(err.to_string());
-            }
-        }
-    }
-    for page in reddit_pages.into_iter().chain(hn_pages) {
-        shared_state.record_success();
-        usage_tracker.add_search(&page);
-        pages.push(page);
-    }
-
-    let queries_executed = expanded.len();
-    // Record every cross-lane discovery by canonical URL BEFORE applying crawl exclusions.
-    if !pages.is_empty() {
-        shared_state.record_discoveries(&pages);
-    }
-
-    let reconciled = {
-        let mut seen = shared_state
-            .seen_urls
-            .lock()
-            .expect("seen_urls lock poisoned");
-        let chosen = reconcile(&pages, &seen, budget);
-        for ranked in &chosen {
-            seen.insert(ranked.canonical_url.clone());
-            seen.insert(ranked.hit.url.clone());
-        }
-        chosen
-    };
-    let mut selected = Vec::with_capacity(reconciled.len());
-    for ranked in reconciled {
-        let primary_query = ranked
-            .discoveries
-            .first()
-            .map(|d| d.query.clone())
-            .unwrap_or_default();
-        let provider_name = ranked.discoveries.first().map(|d| d.provider.clone());
-        selected.push(UrlTask {
-            url: ranked.hit.url,
-            title: ranked.hit.title,
-            source_query: primary_query,
-            lane_name: lane.name.clone(),
-            provider_name,
-            provider_markdown: ranked.hit.markdown,
-            provider_html: ranked.hit.html,
-            provider_snippet: ranked.hit.snippet,
-            fused_score: ranked.fusion_score,
-            discoveries: ranked.discoveries,
-        });
-    }
-
-    (selected, queries_executed)
-}
-
-async fn crawl_tasks(
-    run_id: &str,
-    url_tasks: &[UrlTask],
-    run_paths: &RunPaths,
-    request: &ReviewRunRequest,
-    deps: &ReviewDeps,
-    usage_tracker: &UsageTracker,
-) {
-    if url_tasks.is_empty() {
-        return;
-    }
-    let concurrency = deps
-        .settings
-        .crawl_concurrency_per_lane
-        .min(url_tasks.len())
-        .max(1);
-    let sem = Arc::new(Semaphore::new(concurrency));
-    let futs = url_tasks.iter().map(|task| {
-        let sem = sem.clone();
-        async move {
-            let _permit = sem.acquire_owned().await.ok();
-            crawl_single(run_id, task, run_paths, request, deps, usage_tracker).await;
-        }
-    });
-    join_all(futs).await;
-}
-
-async fn crawl_single(
-    run_id: &str,
-    task: &UrlTask,
-    run_paths: &RunPaths,
-    request: &ReviewRunRequest,
-    deps: &ReviewDeps,
-    usage_tracker: &UsageTracker,
-) {
-    // 1. Domain-specific adapter (Reddit JSON, YouTube captions/Whisper, PDF extract)
-    if let Some(custom) = fetch_custom_content(
-        &task.url,
-        &deps.http_client,
-        &deps.settings,
-        deps.llm.as_ref(),
-        &run_paths.videos,
-        &run_paths.transcripts,
-        &run_paths.pdf,
-    )
-    .await
-    {
-        let html_path =
-            run_paths
-                .html
-                .join(url_to_filename(&task.url, ".html", task.title.as_deref()));
-        let md_path =
-            run_paths
-                .markdown
-                .join(url_to_filename(&task.url, ".md", task.title.as_deref()));
-        let _ = fs::write(&html_path, &custom.html);
-        if fs::write(&md_path, &custom.markdown).is_ok() {
-            let _ = deps
-                .storage
-                .mark_url_fetched(run_id, &task.url, Some(&html_path), &md_path);
-            usage_tracker.add_source(custom.source, 1);
-            if let Some(ref u) = custom.usage {
-                usage_tracker.add_llm(u, custom.model_name.as_deref());
-            }
-            deps.reporter.on_url_done(true);
-            return;
-        }
-    }
-
-    // 2. Search-provider returned full markdown/HTML (instant, no extra crawl needed)
-    if let Some(md) = task
-        .provider_markdown
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let html_path = task.provider_html.as_deref().and_then(|h| {
-            let p = run_paths
-                .html
-                .join(url_to_filename(&task.url, ".html", task.title.as_deref()));
-            fs::write(&p, h).ok().map(|_| p)
-        });
-        let md_path =
-            run_paths
-                .markdown
-                .join(url_to_filename(&task.url, ".md", task.title.as_deref()));
-        if fs::write(&md_path, md).is_ok() {
-            let _ =
-                deps.storage
-                    .mark_url_fetched(run_id, &task.url, html_path.as_deref(), &md_path);
-            usage_tracker.add_source(task.provider_name.as_deref().unwrap_or("search"), 1);
-            deps.reporter.on_url_done(true);
-            return;
-        }
-    } else if let Some(raw_html) = task
-        .provider_html
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        if let Ok(extracted) = html_to_markdown(raw_html, &task.url, Some(&task.source_query)) {
-            let html_path =
-                run_paths
-                    .html
-                    .join(url_to_filename(&task.url, ".html", task.title.as_deref()));
-            let md_path =
-                run_paths
-                    .markdown
-                    .join(url_to_filename(&task.url, ".md", task.title.as_deref()));
-            let _ = fs::write(&html_path, raw_html);
-            if fs::write(&md_path, &extracted.markdown).is_ok() {
-                let _ =
-                    deps.storage
-                        .mark_url_fetched(run_id, &task.url, Some(&html_path), &md_path);
-                usage_tracker.add_source(task.provider_name.as_deref().unwrap_or("search"), 1);
-                deps.reporter.on_url_done(true);
-                return;
-            }
-        }
-    }
-
-    // 3. Static HTTP fetch + native Rust Readability/HTML-to-Markdown
-    let mut best_html: Option<String> = None;
-    let mut best_md: Option<String> = None;
-    let mut last_error: Option<String> = None;
-    let mut needs_browser = false;
-
-    match fetch_static_html(&deps.http_client, &task.url, request.navigation_timeout_ms).await {
-        Ok(html) => match html_to_markdown(&html, &task.url, Some(&task.source_query)) {
-            Ok(extracted) => {
-                let is_thin = extracted.markdown.chars().count() < THIN_MARKDOWN_THRESHOLD_CHARS
-                    || extracted.strategy == "metadata";
-                best_html = Some(html);
-                best_md = Some(extracted.markdown);
-                if is_thin {
-                    needs_browser = true;
-                }
-            }
-            Err(err) => {
-                last_error = Some(err.to_string());
-                needs_browser = true;
-            }
-        },
-        Err(err) => {
-            last_error = Some(err.to_string());
-            needs_browser = true;
-        }
-    }
-
-    // 4. Targeted lazy Chromium fallback (only if static failed or was thin)
-    if needs_browser {
-        match deps
-            .browser
-            .fetch_html(&task.url, request.navigation_timeout_ms, false)
-            .await
-        {
-            Ok(browser_html) => {
-                if let Ok(extracted) =
-                    html_to_markdown(&browser_html, &task.url, Some(&task.source_query))
-                {
-                    let better = best_md
-                        .as_ref()
-                        .map(|prev| extracted.markdown.len() > prev.len())
-                        .unwrap_or(true);
-                    if better {
-                        best_html = Some(browser_html);
-                        best_md = Some(extracted.markdown);
-                    }
-                }
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                if request.headful && should_retry_with_browser(&msg) {
-                    if let Ok(headful_html) = deps
-                        .browser
-                        .fetch_html(&task.url, request.navigation_timeout_ms, true)
-                        .await
-                    {
-                        if let Ok(extracted) =
-                            html_to_markdown(&headful_html, &task.url, Some(&task.source_query))
-                        {
-                            best_html = Some(headful_html);
-                            best_md = Some(extracted.markdown);
-                        }
-                    }
-                }
-                if best_md.is_none() {
-                    last_error = Some(msg);
-                }
-            }
-        }
-    }
-
-    // 5. Fallback to provider highlight excerpt if full fetch failed (explicitly labeled)
-    if best_md.is_none() {
-        if let Some(excerpt) = task
-            .provider_snippet
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            best_md = Some(format!("[Excerpt from search provider]\n\n{excerpt}"));
-        }
-    }
-
-    if let Some(md) = best_md {
-        let html_path = best_html.as_deref().and_then(|h| {
-            let p = run_paths
-                .html
-                .join(url_to_filename(&task.url, ".html", task.title.as_deref()));
-            fs::write(&p, h).ok().map(|_| p)
-        });
-        let md_path =
-            run_paths
-                .markdown
-                .join(url_to_filename(&task.url, ".md", task.title.as_deref()));
-        if fs::write(&md_path, &md).is_ok() {
-            let _ =
-                deps.storage
-                    .mark_url_fetched(run_id, &task.url, html_path.as_deref(), &md_path);
-            usage_tracker.add_source("web", 1);
-            deps.reporter.on_url_done(true);
-            return;
-        }
-    }
-
-    let err_str = last_error.unwrap_or_else(|| "fetch returned no usable content".to_string());
-    warn!("Failed url: {} ({err_str})", task.url);
-    let _ = deps.storage.mark_url_failed(run_id, &task.url, &err_str);
-    deps.reporter.on_url_done(false);
 }
 
 async fn collect_youtube_transcripts(
@@ -1129,32 +457,29 @@ async fn collect_youtube_transcripts(
 }
 
 async fn collect_podcast_transcripts(
-    prompt: &str,
-    run_paths: &RunPaths,
+    ctx: &RunCtx<'_>,
     max_episodes: usize,
-    profile: &ResearchProfile,
-    deps: &ReviewDeps,
-    usage_tracker: &UsageTracker,
 ) -> Vec<PodcastTranscript> {
     if max_episodes == 0 {
         return Vec::new();
     }
-    let query = build_media_query(prompt, profile, "podcast");
-    let _permit = deps.search_limiter.acquire().await;
-    let page = match deps
-        .search_provider
-        .search(
-            &query,
-            search_result_request_size(max_episodes, &deps.settings),
-        )
-        .await
-    {
-        Ok(p) => {
-            drop(_permit);
-            usage_tracker.add_search(&p);
-            p
-        }
-        Err(_) => return Vec::new(),
+    let RunCtx {
+        deps,
+        run_paths,
+        usage: usage_tracker,
+        ..
+    } = ctx;
+    let query = build_media_query(&ctx.request.prompt, ctx.profile, "podcast");
+    let search = WebSearch {
+        lane: "Podcast Evidence",
+        round: 0,
+        query: &query,
+        intent: "find podcast episodes",
+        category: None,
+        limit: search_result_request_size(max_episodes, &deps.settings),
+    };
+    let Some(page) = web_search(ctx, search).await.page else {
+        return Vec::new();
     };
 
     let episodes = select_podcast_episodes(&deps.http_client, &page.hits, max_episodes).await;
@@ -1343,152 +668,6 @@ pub fn allocate_search_query_budgets(
         }
     }
     budgets
-}
-
-fn seed_budget_for(total_budget: usize, ratio: f64) -> usize {
-    if total_budget <= 3 {
-        return total_budget;
-    }
-    let planned = (total_budget as f64 * ratio).round() as usize;
-    planned.clamp(1, total_budget - 1)
-}
-
-fn initial_feedback_size(budget: usize, total_tasks: usize) -> usize {
-    if total_tasks == 0 {
-        return 0;
-    }
-    let target = (budget / 3).clamp(3, 5);
-    total_tasks.min(target)
-}
-
-fn refinement_targets(budget: usize) -> Vec<usize> {
-    if budget == 0 {
-        return Vec::new();
-    }
-    if budget <= 3 {
-        return (1..=budget).collect();
-    }
-    let first = ((budget as f64 * 0.3).round() as usize).max(1);
-    let mut second = ((budget as f64 * 0.6) as usize).max(first + 1);
-    if second >= budget {
-        second = (budget - 1).max(first + 1);
-    }
-    let mut set = vec![first, second, budget];
-    set.sort_unstable();
-    set.dedup();
-    set
-}
-
-fn search_result_request_size(target_count: usize, settings: &Settings) -> usize {
-    if target_count == 0 {
-        return 0;
-    }
-    settings
-        .search_num_results
-        .min((target_count * 2).max(settings.search_min_results_per_query))
-}
-
-fn exa_category_for_query(
-    profile: &ResearchProfile,
-    query_idx: usize,
-    is_seed_round: bool,
-) -> Option<&'static str> {
-    if !is_seed_round || profile.exa_categories.is_empty() {
-        return None;
-    }
-    if profile.exa_primary_category {
-        if query_idx == 0 {
-            return Some(profile.exa_categories[0]);
-        }
-        return None;
-    }
-    if query_idx == 0 {
-        return None;
-    }
-    profile.exa_categories.get(query_idx - 1).copied()
-}
-
-fn lane_targets_reddit(lane: &LaneSpec, queries: &[SearchQuery]) -> bool {
-    let mentions_reddit = |text: &str| {
-        let lower = text.to_ascii_lowercase();
-        lower.contains("reddit") || lower.contains("r/")
-    };
-    mentions_reddit(&lane.name)
-        || mentions_reddit(&lane.goal)
-        || queries.iter().any(|q| mentions_reddit(&q.query))
-}
-
-fn lane_targets_hn(lane: &LaneSpec, queries: &[SearchQuery]) -> bool {
-    let mentions_hn = |text: &str| {
-        let lower = text.to_ascii_lowercase();
-        lower.contains("hacker news")
-            || lower.contains("ycombinator")
-            || lower
-                .split(|c: char| !c.is_alphanumeric())
-                .any(|tok| tok == "hn")
-    };
-    mentions_hn(&lane.name)
-        || mentions_hn(&lane.goal)
-        || queries.iter().any(|q| mentions_hn(&q.query))
-}
-
-fn store_url_records(storage: &Storage, run_id: &str, tasks: &[UrlTask]) {
-    if tasks.is_empty() {
-        return;
-    }
-    let records: Vec<UrlRecord> = tasks
-        .iter()
-        .map(|t| UrlRecord {
-            run_id: run_id.to_string(),
-            url: t.url.clone(),
-            title: t.title.clone(),
-            source_query: format!("{}: {}", t.lane_name, t.source_query),
-            status: UrlStatus::Pending,
-            html_path: None,
-            markdown_path: None,
-            error: None,
-        })
-        .collect();
-    let _ = storage.insert_urls(&records);
-}
-
-fn build_evidence_snippets(url_tasks: &[UrlTask], markdown_dir: &Path) -> String {
-    let mut snippets = Vec::new();
-    for task in url_tasks {
-        let Some(path) = find_url_artifact(markdown_dir, &task.url, ".md", task.title.as_deref())
-        else {
-            continue;
-        };
-        let raw = fs::read_to_string(path).unwrap_or_default();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        snippets.push(format!("URL: {}\n{trimmed}", task.url));
-    }
-    snippets.join("\n\n")
-}
-
-fn build_lane_markdown(lane: &LaneSpec, url_tasks: &[UrlTask], markdown_dir: &Path) -> String {
-    let mut parts = vec![
-        format!("# Lane: {}", lane.name),
-        lane.goal.clone(),
-        String::new(),
-    ];
-    for task in url_tasks {
-        let Some(path) = find_url_artifact(markdown_dir, &task.url, ".md", task.title.as_deref())
-        else {
-            continue;
-        };
-        let raw = fs::read_to_string(path).unwrap_or_default();
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let title = task.title.as_deref().unwrap_or("(untitled)");
-        parts.push(format!("## {title}\nURL: {}\n\n{trimmed}\n", task.url));
-    }
-    parts.join("\n")
 }
 
 fn build_raw_synthesis_context(
@@ -1788,6 +967,7 @@ fn log_usage_snapshot(snapshot: &UsageSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::url_to_filename;
 
     #[test]
     fn allocates_lane_and_search_budgets_fairly() {
@@ -1835,11 +1015,13 @@ mod tests {
                 provider: "exa".into(),
                 query: "Bosch 800 decibel measurement".into(),
                 rank: 1,
+                lane: Some("Acoustics".into()),
             },
             Discovery {
                 provider: "exa".into(),
                 query: "Bosch 800 quiet apartment review".into(),
                 rank: 2,
+                lane: Some("Acoustics".into()),
             },
         ];
 

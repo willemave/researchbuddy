@@ -4,6 +4,8 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+const TAVILY_USD_PER_CREDIT: f64 = 0.008;
+
 #[derive(Clone)]
 pub enum SearchBackend {
     Exa {
@@ -28,7 +30,16 @@ pub struct SearchProvider {
     client: Client,
     backend: SearchBackend,
     api_key: String,
-    endpoint_override: Option<String>,
+    base_url: String,
+}
+
+/// One call to a keyless or native search (Reddit, Hacker News). A page may have no hits.
+#[derive(Debug)]
+pub struct SearchAttempt {
+    pub provider: &'static str,
+    pub query: String,
+    pub result: Result<SearchPage>,
+    pub latency_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -62,6 +73,13 @@ pub struct SearchPage {
     pub usage: SearchUsage,
 }
 
+/// Text of one page read through the provider. `markdown` is `None` when it had none.
+#[derive(Clone, Debug)]
+pub struct UrlContent {
+    pub markdown: Option<String>,
+    pub usage: SearchUsage,
+}
+
 impl SearchBackend {
     pub fn name(&self) -> &'static str {
         match self {
@@ -71,12 +89,79 @@ impl SearchBackend {
         }
     }
 
-    fn endpoint(&self) -> &'static str {
+    fn base_url(&self) -> &'static str {
         match self {
-            Self::Exa { .. } => "https://api.exa.ai/search",
-            Self::Tavily { .. } => "https://api.tavily.com/search",
-            Self::Firecrawl { .. } => "https://api.firecrawl.dev/v2/search",
+            Self::Exa { .. } => "https://api.exa.ai",
+            Self::Tavily { .. } => "https://api.tavily.com",
+            Self::Firecrawl { .. } => "https://api.firecrawl.dev/v2",
         }
+    }
+
+    fn content_request(&self, url: &str) -> (&'static str, Value) {
+        match self {
+            Self::Exa { .. } => ("/contents", json!({"urls":[url],"text":true})),
+            Self::Tavily { .. } => (
+                "/extract",
+                json!({"urls":[url],"format":"markdown","include_usage":true}),
+            ),
+            Self::Firecrawl { .. } => (
+                "/scrape",
+                json!({"url":url,"formats":["markdown"],"onlyMainContent":true}),
+            ),
+        }
+    }
+
+    fn parse_content(&self, data: &Value) -> UrlContent {
+        let mut usage = SearchUsage {
+            requested_results: 1,
+            ..Default::default()
+        };
+        let text = match self {
+            Self::Exa { .. } => {
+                usage.reported_usd = data.pointer("/costDollars/total").and_then(Value::as_f64);
+                data.pointer("/results/0/text")
+            }
+            Self::Tavily { .. } => {
+                usage.reported_credits = data.pointer("/usage/credits").and_then(Value::as_f64);
+                data.pointer("/results/0/raw_content")
+            }
+            Self::Firecrawl { .. } => {
+                let page_status = data
+                    .pointer("/data/metadata/statusCode")
+                    .and_then(Value::as_u64);
+                if page_status.is_some_and(|code| code >= 400) {
+                    None
+                } else {
+                    data.pointer("/data/markdown")
+                }
+            }
+        };
+        let markdown = text
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        usage.returned_results = usize::from(markdown.is_some());
+        // List prices: Exa $1 per 1,000 pages; Tavily 1 credit per 5 pages; Firecrawl 1 credit.
+        if markdown.is_some() {
+            match self {
+                Self::Exa { .. } if usage.reported_usd.is_none() => {
+                    usage.estimated_usd = Some(0.001)
+                }
+                Self::Tavily { .. } if usage.reported_credits.is_none() => {
+                    usage.estimated_credits = Some(0.2)
+                }
+                Self::Firecrawl { .. } => usage.estimated_credits = Some(1.0),
+                _ => {}
+            }
+        }
+        if matches!(self, Self::Tavily { .. }) {
+            usage.estimated_usd = usage
+                .reported_credits
+                .or(usage.estimated_credits)
+                .map(|credits| credits * TAVILY_USD_PER_CREDIT);
+        }
+        UrlContent { markdown, usage }
     }
 
     fn payload(&self, query: &str, limit: usize, category: Option<&str>) -> (usize, Value) {
@@ -154,7 +239,7 @@ impl SearchBackend {
                 usage.estimated_usd = usage
                     .reported_credits
                     .or(usage.estimated_credits)
-                    .map(|credits| credits * 0.008);
+                    .map(|credits| credits * TAVILY_USD_PER_CREDIT);
                 data.get("results")
             }
             Self::Firecrawl { .. } => {
@@ -236,7 +321,7 @@ impl SearchBackend {
 impl SearchProvider {
     pub fn from_settings(client: Client, settings: &crate::config::Settings) -> Result<Self> {
         use crate::domain::SearchProviderName;
-        let provider = settings.effective_search_provider();
+        let provider = settings.effective_search_provider()?;
         let backend = match provider {
             SearchProviderName::Exa => SearchBackend::Exa {
                 search_type: settings.exa_search_type.clone(),
@@ -263,22 +348,32 @@ impl SearchProvider {
         Ok(Self::new(
             client,
             backend,
-            settings.search_provider_api_key(Some(provider)).into(),
+            settings.search_provider_api_key(provider).into(),
         ))
     }
 
     pub fn new(client: Client, backend: SearchBackend, api_key: String) -> Self {
+        let base_url = backend.base_url().to_string();
         Self {
             client,
             backend,
             api_key,
-            endpoint_override: None,
+            base_url,
         }
     }
 
-    pub fn with_endpoint(mut self, endpoint: impl Into<String>) -> Self {
-        self.endpoint_override = Some(endpoint.into());
+    /// Send every call (search and content) to another host, for offline tests.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
         self
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    pub fn supports_categories(&self) -> bool {
+        matches!(self.backend, SearchBackend::Exa { .. })
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<SearchPage> {
@@ -291,45 +386,42 @@ impl SearchProvider {
         limit: usize,
         category: Option<&str>,
     ) -> Result<SearchPage> {
-        let endpoint = self
-            .endpoint_override
-            .as_deref()
-            .unwrap_or_else(|| self.backend.endpoint());
-        self.search_at(endpoint, query, limit, category).await
+        ensure!(!query.trim().is_empty(), "search query is empty");
+        let (requested, body) = self.backend.payload(query, limit, category);
+        ensure!(requested > 0, "search limit must be positive");
+        let data = self.post("/search", &body).await?;
+        self.backend.parse(query, requested, &data)
     }
 
-    async fn search_at(
-        &self,
-        endpoint: &str,
-        query: &str,
-        limit: usize,
-        category: Option<&str>,
-    ) -> Result<SearchPage> {
-        let provider = self.backend.name();
+    /// Read one page through the provider's URL-to-content API.
+    pub async fn fetch_url_content(&self, url: &str) -> Result<UrlContent> {
+        let (path, body) = self.backend.content_request(url);
+        let data = self.post(path, &body).await?;
+        Ok(self.backend.parse_content(&data))
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        let provider = self.name();
         ensure!(
             !self.api_key.trim().is_empty(),
             "{provider} API key is missing"
         );
-        ensure!(!query.trim().is_empty(), "search query is empty");
-        let (requested, body) = self.backend.payload(query, limit, category);
-        ensure!(requested > 0, "search limit must be positive");
         let response = self
             .client
-            .post(endpoint)
+            .post(format!("{}{path}", self.base_url.trim_end_matches('/')))
             .bearer_auth(&self.api_key)
             .timeout(std::time::Duration::from_secs(60))
-            .json(&body)
+            .json(body)
             .send()
             .await
-            .with_context(|| format!("{provider} search request failed"))?;
+            .with_context(|| format!("{provider} {path} request failed"))?;
         if !response.status().is_success() {
-            bail!("{provider} search returned HTTP {}", response.status());
+            bail!("{provider} {path} returned HTTP {}", response.status());
         }
-        let data = response
+        response
             .json()
             .await
-            .with_context(|| format!("invalid {provider} search response"))?;
-        self.backend.parse(query, requested, &data)
+            .with_context(|| format!("invalid {provider} {path} response"))
     }
 }
 
@@ -387,10 +479,83 @@ mod tests {
                 .mount(&server)
                 .await;
             let page = SearchProvider::new(client.clone(), backend, "test".into())
-                .search_at(&server.uri(), "test", 10, None)
+                .with_base_url(server.uri())
+                .search("test", 10)
                 .await
                 .unwrap();
             assert_eq!(page.hits[0].markdown.as_deref(), Some(document));
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_one_page_through_each_provider_and_prices_it() {
+        use wiremock::{
+            matchers::{body_partial_json, header, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let url = "https://paper.test/a";
+        let firecrawl = || SearchBackend::Firecrawl {
+            country: "US".into(),
+            location: None,
+        };
+        let cases = [
+            (
+                SearchBackend::Exa {
+                    search_type: "auto".into(),
+                    user_location: "US".into(),
+                    highlight_characters: None,
+                },
+                "/contents",
+                json!({"urls":[url],"text":true}),
+                json!({"costDollars":{"total":0.002},"results":[{"text":" Exa page "}]}),
+                (Some("Exa page"), Some(0.002), None),
+            ),
+            (
+                SearchBackend::Tavily {
+                    depth: "basic".into(),
+                    topic: "general".into(),
+                    auto_parameters: false,
+                    max_results: 5,
+                },
+                "/extract",
+                json!({"urls":[url],"format":"markdown"}),
+                json!({"results":[{"raw_content":"Tavily page"}],"usage":{"credits":1}}),
+                (Some("Tavily page"), Some(0.008), Some(1.0)),
+            ),
+            (
+                firecrawl(),
+                "/scrape",
+                json!({"url":url,"formats":["markdown"]}),
+                json!({"data":{"markdown":"Firecrawl page","metadata":{"statusCode":200}}}),
+                (Some("Firecrawl page"), None, Some(1.0)),
+            ),
+            (
+                firecrawl(),
+                "/scrape",
+                json!({"url":url}),
+                json!({"data":{"markdown":"Not found","metadata":{"statusCode":404}}}),
+                (None, None, None),
+            ),
+        ];
+        for (backend, route, body, response, (text, usd, credits)) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path(route))
+                .and(header("Authorization", "Bearer test"))
+                .and(body_partial_json(body))
+                .respond_with(ResponseTemplate::new(200).set_body_json(response))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let content = SearchProvider::new(Client::new(), backend, "test".into())
+                .with_base_url(server.uri())
+                .fetch_url_content(url)
+                .await
+                .unwrap();
+            assert_eq!(content.markdown.as_deref(), text);
+            let usage = content.usage;
+            assert_eq!(usage.reported_usd.or(usage.estimated_usd), usd);
+            assert_eq!(usage.reported_credits.or(usage.estimated_credits), credits);
         }
     }
 

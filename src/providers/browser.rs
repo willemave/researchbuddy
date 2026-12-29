@@ -9,7 +9,13 @@ use chromiumoxide::{Browser, BrowserConfig};
 use futures_util::StreamExt;
 use tokio::sync::Mutex;
 
+use crate::providers::challenge::html_challenge;
+
 const MAX_STATIC_HTML_BYTES: usize = 8 * 1024 * 1024;
+
+/// Final address and HTTP status of the page. Status 0 means Chrome did not report one.
+const NAVIGATION_RESULT_JS: &str = "[location.href, \
+     performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0]";
 
 const HEADFUL_RETRY_MARKERS: &[&str] = &[
     "access denied",
@@ -31,9 +37,34 @@ pub fn should_retry_with_browser(error_message: &str) -> bool {
     HEADFUL_RETRY_MARKERS.iter().any(|m| lowered.contains(m))
 }
 
+/// One page as fetched, before anyone decides whether it is evidence.
+#[derive(Debug, Clone)]
+pub struct FetchedHtml {
+    pub html: String,
+    /// `None` when the browser did not report one.
+    pub status_code: Option<u16>,
+    pub final_url: String,
+}
+
+impl FetchedHtml {
+    /// The HTML, unless the server answered with an error status or a bot check.
+    pub fn into_page_html(self) -> Result<String> {
+        if let Some(code) = self.status_code.filter(|code| *code >= 400) {
+            bail!("HTTP {code} from {}", self.final_url);
+        }
+        if let Some(marker) = html_challenge(&self.html) {
+            bail!(
+                "blocked by a bot check at {} (\"{marker}\")",
+                self.final_url
+            );
+        }
+        Ok(self.html)
+    }
+}
+
 #[async_trait]
 pub trait BrowserFetcher: Send + Sync {
-    async fn fetch_html(&self, url: &str, timeout_ms: u64, headful: bool) -> Result<String>;
+    async fn fetch_html(&self, url: &str, timeout_ms: u64, headful: bool) -> Result<FetchedHtml>;
     async fn close(&self);
 }
 
@@ -109,7 +140,7 @@ impl LazyChromiumFetcher {
 
 #[async_trait]
 impl BrowserFetcher for LazyChromiumFetcher {
-    async fn fetch_html(&self, url: &str, timeout_ms: u64, headful: bool) -> Result<String> {
+    async fn fetch_html(&self, url: &str, timeout_ms: u64, headful: bool) -> Result<FetchedHtml> {
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return Err(anyhow!("only http(s) URLs are supported"));
         }
@@ -124,23 +155,41 @@ impl BrowserFetcher for LazyChromiumFetcher {
             .with_context(|| format!("browser page open timed out for {url}"))?
             .with_context(|| format!("failed to open browser page for {url}"))?;
 
-        let html_result = async {
+        let fetched = async {
             let _ = tokio::time::timeout(
                 Duration::from_millis(timeout_ms.min(8_000)),
                 page.find_element("body"),
             )
             .await;
             tokio::time::sleep(Duration::from_millis(750)).await;
-            tokio::time::timeout(timeout, page.content())
+            let (final_url, status) = tokio::time::timeout(timeout, async {
+                page.evaluate(NAVIGATION_RESULT_JS)
+                    .await?
+                    .into_value::<(String, u16)>()
+                    .map_err(anyhow::Error::from)
+            })
+            .await
+            .with_context(|| format!("browser status read timed out for {url}"))?
+            .with_context(|| format!("failed to read browser status for {url}"))?;
+            // Chrome shows its own page, such as chrome-error://, when a load fails.
+            if !final_url.starts_with("http") {
+                bail!("browser could not load {url}");
+            }
+            let html = tokio::time::timeout(timeout, page.content())
                 .await
                 .with_context(|| format!("browser HTML read timed out for {url}"))?
-                .with_context(|| format!("failed to read browser HTML for {url}"))
+                .with_context(|| format!("failed to read browser HTML for {url}"))?;
+            Ok(FetchedHtml {
+                html,
+                status_code: (status > 0).then_some(status),
+                final_url,
+            })
         }
         .await;
 
         // Always close the tab even if content read failed or timed out.
         let _ = tokio::time::timeout(Duration::from_secs(3), page.close()).await;
-        html_result
+        fetched
     }
 
     async fn close(&self) {
@@ -161,7 +210,7 @@ pub async fn fetch_static_html(
     client: &reqwest::Client,
     url: &str,
     timeout_ms: u64,
-) -> Result<String> {
+) -> Result<FetchedHtml> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(anyhow!("only http(s) URLs are supported"));
     }
@@ -177,6 +226,7 @@ pub async fn fetch_static_html(
         .with_context(|| format!("HTTP fetch failed for {url}"))?;
 
     let status = response.status();
+    let final_url = response.url().to_string();
     if !status.is_success() {
         return Err(anyhow!("HTTP {} fetching {}", status.as_u16(), url));
     }
@@ -212,7 +262,11 @@ pub async fn fetch_static_html(
         bytes.extend_from_slice(&data);
     }
 
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    Ok(FetchedHtml {
+        html: String::from_utf8_lossy(&bytes).into_owned(),
+        status_code: Some(status.as_u16()),
+        final_url,
+    })
 }
 
 pub fn build_http_client() -> Result<reqwest::Client> {
