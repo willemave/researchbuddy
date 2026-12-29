@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -13,6 +13,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 use researchbuddy::domain::{LlmUsage, ResearchMode, ReviewRunRequest};
 use researchbuddy::llm::{LlmRequest, LlmResponse, LlmRunner};
 use researchbuddy::pipeline::run_review;
+use researchbuddy::providers::browser::{BrowserFetcher, FetchedHtml};
 
 mod support;
 use support::{offline_deps, offline_settings};
@@ -164,6 +165,73 @@ async fn blocked_pages_use_provider_text_and_dead_pages_are_replaced() {
     assert!(!stored
         .iter()
         .any(|text| text.contains("Verify you are human")));
+}
+
+/// Blocks the hidden browser and serves the page to a visible one.
+struct VisibleOnlyBrowser {
+    hidden_page: FetchedHtml,
+    visits: Mutex<Vec<bool>>,
+}
+
+#[async_trait]
+impl BrowserFetcher for VisibleOnlyBrowser {
+    async fn fetch_html(&self, url: &str, _timeout_ms: u64, headful: bool) -> Result<FetchedHtml> {
+        self.visits.lock().unwrap().push(headful);
+        if headful {
+            return Ok(FetchedHtml {
+                html: article("Visible model"),
+                status_code: Some(200),
+                final_url: url.to_string(),
+            });
+        }
+        Ok(self.hidden_page.clone())
+    }
+    async fn close(&self) {}
+}
+
+/// Browser visits (true for visible) and pages read, for one URL that only a browser can open.
+async fn visits_when_hidden_gets(status: u16, html: &str, headful: bool) -> (Vec<bool>, usize) {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = offline_settings(tmp.path(), &[]);
+    let site = MockServer::start().await;
+    let exa = MockServer::start().await;
+    let hit = json!({"url": format!("{}/page", site.uri()), "title": "Page"});
+    let other = json!({"url": "https://other.test/", "text": "Other source text. ".repeat(30)});
+    Mock::given(path("/search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results": [hit, other]})))
+        .mount(&exa)
+        .await;
+    let browser = Arc::new(VisibleOnlyBrowser {
+        hidden_page: FetchedHtml {
+            html: html.to_string(),
+            status_code: Some(status),
+            final_url: site.uri(),
+        },
+        visits: Mutex::default(),
+    });
+    let llm = Arc::new(PlannedLanes(json!([lane("Noise", 2)])));
+    let mut deps = offline_deps(&settings, llm, &exa);
+    deps.browser = browser.clone();
+    let mut request = request(&settings.storage_path, 2);
+    request.headful = headful;
+    let result = run_review(&request, &deps, None, true).await.unwrap();
+    let visits = browser.visits.lock().unwrap().clone();
+    (visits, result.stats.fetched)
+}
+
+#[tokio::test]
+async fn a_blocked_hidden_browser_is_retried_in_a_visible_window_when_allowed() {
+    let check = "<title>Just a moment...</title><body>Verify you are human</body>";
+    let (forbidden, challenged, not_allowed, missing) = tokio::join!(
+        visits_when_hidden_gets(403, "<p>No</p>", true),
+        visits_when_hidden_gets(200, check, true),
+        visits_when_hidden_gets(403, "<p>No</p>", false),
+        visits_when_hidden_gets(404, "<p>Gone</p>", true),
+    );
+    assert_eq!(forbidden, (vec![false, true], 2));
+    assert_eq!(challenged, (vec![false, true], 2));
+    assert_eq!(not_allowed, (vec![false], 1));
+    assert_eq!(missing, (vec![false], 1));
 }
 
 #[tokio::test]

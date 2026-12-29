@@ -221,7 +221,8 @@ fn link(card: &SourceCard, max_title_chars: usize) -> String {
         .title
         .as_deref()
         .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
-        .map(|t| t.replace(['[', ']'], ""))
+        // A `|` would end the cell when a table row cites this source.
+        .map(|t| t.replace(['[', ']'], "").replace('|', "–"))
         // A title that is itself an address would be a second, different URL.
         .filter(|t| !t.is_empty() && !t.contains("://"))
         .unwrap_or_else(|| host(&card.url));
@@ -230,7 +231,8 @@ fn link(card: &SourceCard, max_title_chars: usize) -> String {
         .url
         .replace(' ', "%20")
         .replace('(', "%28")
-        .replace(')', "%29");
+        .replace(')', "%29")
+        .replace('|', "%7C");
     format!("[{title}]({url})")
 }
 
@@ -252,7 +254,10 @@ fn host(url: &str) -> String {
 }
 
 fn url_key(url: &str) -> String {
-    let decoded = url.replace("%28", "(").replace("%29", ")");
+    let decoded = url
+        .replace("%28", "(")
+        .replace("%29", ")")
+        .replace("%7C", "|");
     canonical_url(&decoded).unwrap_or(decoded)
 }
 
@@ -404,6 +409,20 @@ mod tests {
             "{text}"
         );
         assert!(sources.contains(title));
+    }
+
+    #[test]
+    fn a_title_with_pipes_does_not_split_a_table_row() {
+        let mut cards = vec![card(
+            "https://a.test/1?q=a|b",
+            "Best Dishwashers | Wirecutter",
+        )];
+        assign_source_ids(&mut cards);
+        let table = "| Model | Noise |\n|---|---|\n| Bosch 800 | 42 dB [S1] |";
+        let report = bind_and_verify_citations(table, &SourceCatalog::new(&cards));
+        let row = report.markdown.lines().nth(2).unwrap();
+        assert_eq!(row.matches('|').count(), 3, "{row}");
+        assert!(row.contains("Best Dishwashers – Wirecutter"));
     }
 
     #[test]

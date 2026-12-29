@@ -50,13 +50,10 @@ impl FetchedHtml {
     /// The HTML, unless the server answered with an error status or a bot check.
     pub fn into_page_html(self) -> Result<String> {
         if let Some(code) = self.status_code.filter(|code| *code >= 400) {
-            bail!("HTTP {code} from {}", self.final_url);
+            bail!("HTTP {code}");
         }
         if let Some(marker) = html_challenge(&self.html) {
-            bail!(
-                "blocked by a bot check at {} (\"{marker}\")",
-                self.final_url
-            );
+            bail!("blocked by a bot check (\"{marker}\")");
         }
         Ok(self.html)
     }

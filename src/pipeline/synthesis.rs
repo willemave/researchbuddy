@@ -506,7 +506,15 @@ fn render_report_body(review: &ReviewSynthesis, catalog: &SourceCatalog<'_>) -> 
 fn bullets(items: &[String]) -> String {
     items
         .iter()
-        .map(|item| format!("- {}", item.trim()))
+        // Models sometimes write the bullet themselves.
+        .map(|item| {
+            let text = item.trim();
+            let text = text
+                .strip_prefix("- ")
+                .or(text.strip_prefix("* "))
+                .unwrap_or(text);
+            format!("- {text}")
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }

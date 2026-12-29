@@ -122,10 +122,12 @@ pub fn refresh_cards_for_question(
         .collect();
     let mut refreshed = memory.clone();
     for card in &mut refreshed.source_cards {
-        let Some(raw) = stored_paths
-            .get(&card.url)
-            .and_then(|path| fs::read_to_string(path).ok())
-        else {
+        // The database may be missing the page, for example after a copy to another machine.
+        let path = stored_paths.get(&card.url).cloned().or_else(|| {
+            let title = card.title.as_deref();
+            find_url_artifact(&run_dir.join("markdown"), &card.url, ".md", title)
+        });
+        let Some(raw) = path.and_then(|path| fs::read_to_string(path).ok()) else {
             continue;
         };
         let text =

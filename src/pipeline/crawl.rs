@@ -9,7 +9,7 @@ use tracing::warn;
 
 use crate::domain::UrlTask;
 use crate::pipeline::review::RunCtx;
-use crate::providers::browser::{fetch_static_html, should_retry_with_browser};
+use crate::providers::browser::{fetch_static_html, should_retry_with_browser, FetchedHtml};
 use crate::providers::challenge::text_challenge;
 use crate::providers::media::{fetch_custom_content, CustomContent};
 use crate::storage::url_to_filename;
@@ -254,14 +254,19 @@ async fn read_provider_contents(ctx: &RunCtx<'_>, task: &UrlTask) -> Result<Page
 
 async fn read_with_browser(ctx: &RunCtx<'_>, task: &UrlTask) -> Result<PageText> {
     let timeout_ms = ctx.request.navigation_timeout_ms;
-    let browser = &ctx.deps.browser;
-    let fetched = match browser.fetch_html(&task.url, timeout_ms, false).await {
+    let open_page = async |headful| {
+        let fetched = ctx.deps.browser.fetch_html(&task.url, timeout_ms, headful);
+        fetched.await.and_then(FetchedHtml::into_page_html)
+    };
+    // Some sites block hidden browsers only, by status or with a bot check. A visible window is
+    // tried once. If the site still asks for a check, the read fails.
+    let html = match open_page(false).await {
         Err(err) if ctx.request.headful && should_retry_with_browser(&err.to_string()) => {
-            browser.fetch_html(&task.url, timeout_ms, true).await?
+            open_page(true).await?
         }
         other => other?,
     };
-    PageText::from_html(PageReader::Browser, fetched.into_page_html()?, task)
+    PageText::from_html(PageReader::Browser, html, task)
 }
 
 fn read_excerpt(task: &UrlTask) -> Option<PageText> {
