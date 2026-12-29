@@ -69,15 +69,15 @@ $skill-installer https://github.com/<owner>/<repo>/tree/main/skills/research
 
 ## Bot install paths
 
-From Git:
+From Homebrew:
 ```bash
-uv tool install git+https://github.com/<owner>/<repo>.git
+brew tap willemave/researchbuddy && brew install researchbuddy
 researchbuddy doctor
 ```
 
-From a release wheel:
+From Git:
 ```bash
-uv tool install researchbuddy-0.1.7-py3-none-any.whl
+cargo install --locked --git https://github.com/<owner>/<repo>.git
 researchbuddy doctor
 ```
 
@@ -88,59 +88,25 @@ Run:
 ./scripts/release-check.sh
 ```
 
-This performs:
-- dependency sync
-- `ruff check`
-- `pytest`
-- `uv build`
+This runs `cargo fmt --check`, `clippy`, the offline tests and a release build, then checks the version and the main commands of the built binary.
 
 ## GitHub CI
 
-The repository now includes:
-- `.github/workflows/ci.yml`
-- `.github/workflows/release.yml`
+`.github/workflows/release.yml` runs the same checks when you push a tag such as `v0.3.0`, then creates a GitHub Release if there is none. Start it by hand (`gh workflow run release.yml`) to run only the checks.
 
-Behavior:
-- CI runs on pushes and pull requests.
-- Release runs when you push a tag like `v0.1.1`.
-- The release workflow builds `dist/` artifacts and attaches them to a GitHub Release.
+## Release flow
 
-## Production push flow
-
-Push to GitHub:
-```bash
-git add .
-git commit -m "Prepare production release"
-git push origin <branch>
-```
-
-Create a tagged release:
-```bash
-git tag v0.1.1
-git push origin v0.1.1
-```
-
-After the tag push:
-- GitHub Actions runs release checks.
-- A GitHub Release is created.
-- Built wheel and sdist files are attached under `dist/`.
+1. Set the new version in `Cargo.toml` and run `cargo check` to update `Cargo.lock`.
+2. Commit, push to `main`, and run the release workflow by hand.
+3. Tag the commit and push the tag, for example `git tag v0.3.0 && git push origin v0.3.0`.
+4. Update the Homebrew formula as described in [`homebrew.md`](homebrew.md).
 
 ## Runtime requirements for the bot
 
-Minimum:
-- Python 3.13
-- `uv`
-- `codex` installed and logged in
-- Playwright browsers installed
-- required API keys in environment
-
-Recommended setup sequence:
-```bash
-uv sync
-uv run playwright install
-researchbuddy doctor
-researchbuddy --help
-```
+- The `researchbuddy` binary and `ffmpeg`
+- `codex`, `claude` or `amp`, installed and logged in
+- One search provider: run `researchbuddy setup`, or set its API key in the environment
+- Chrome, only for pages that a plain request cannot read or for searches without an API key
 
 ## Important limitation
 

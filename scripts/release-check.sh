@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
+# Checks a release of the Rust CLI. Homebrew builds from the tagged source, so nothing is packaged.
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$ROOT_DIR"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-if ! command -v uv >/dev/null 2>&1; then
-  echo "uv not found. Install uv first: https://docs.astral.sh/uv/" >&2
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
+
+BIN=target/release/researchbuddy
+VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+[[ "$("$BIN" --version)" == "researchbuddy $VERSION" ]]
+if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+  echo "Tag $GITHUB_REF_NAME does not match version $VERSION in Cargo.toml" >&2
   exit 1
 fi
-
-uv sync
-uv run ruff check .
-uv run pytest app/tests/ -q
-uv build
+"$BIN" setup --help >/dev/null
+"$BIN" start --help | grep -e "--x " >/dev/null
+echo "Release checks passed for $VERSION"

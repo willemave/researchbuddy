@@ -140,7 +140,7 @@ Notes:
 
 ### `scripts/`
 
-- `scripts/release-check.sh`: release gate that runs `uv sync`, `ruff check`, `pytest`, and `uv build`.
+- `scripts/release-check.sh`: release gate that runs `cargo fmt`, `clippy`, the tests and a release build, then checks the binary.
 - `scripts/researchbuddy`: local wrapper that executes the installed CLI through `uv run --project`.
 
 ## Skills

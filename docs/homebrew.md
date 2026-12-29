@@ -32,23 +32,19 @@ researchbuddy tap export --output-dir /absolute/path/to/homebrew-researchbuddy
 
 ## Publish flow
 
-1. Create and push a tagged release in the source repo, for example `v0.1.7`.
-2. Regenerate the dependency constraints from the source lockfile:
+1. Create and push a tagged release in the source repo, for example `v0.3.0`.
+2. Compute the release tarball SHA:
    ```bash
-   uv export --format requirements-txt --no-hashes --no-dev --no-emit-project -o constraints.txt
+   curl -L https://github.com/<owner>/researchbuddy/archive/refs/tags/v0.3.0.tar.gz | shasum -a 256
    ```
-3. Compute the release tarball SHA:
-   ```bash
-   curl -L https://github.com/<owner>/researchbuddy/archive/refs/tags/v0.1.7.tar.gz | shasum -a 256
-   ```
-4. Update `Formula/researchbuddy.rb` with the real `sha256`.
-5. Validate the tap:
+3. Update `Formula/researchbuddy.rb` with the real `sha256`.
+4. Validate the tap:
    ```bash
    brew audit --strict --online researchbuddy
    brew install --build-from-source ./Formula/researchbuddy.rb
    brew test researchbuddy
    ```
-6. Push the tap repo to `https://github.com/<owner>/homebrew-researchbuddy`.
+5. Push the tap repo to `https://github.com/<owner>/homebrew-researchbuddy`.
 
 ## User install
 
