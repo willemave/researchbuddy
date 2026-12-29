@@ -1,7 +1,11 @@
 //! Research workflow pipeline: planning, refinement, synthesis, review orchestration, and follow-up.
 
+pub(crate) mod citation_check;
+pub mod citations;
 pub mod crawl;
+pub(crate) mod evidence;
 pub mod followup;
+pub(crate) mod gap_closure;
 pub mod lane;
 pub mod planning;
 pub mod refinement;
@@ -11,6 +15,7 @@ pub mod search_state;
 pub mod synthesis;
 pub mod telemetry;
 
+pub use citations::*;
 pub use followup::*;
 pub use planning::*;
 pub use refinement::*;

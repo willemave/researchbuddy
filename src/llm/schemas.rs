@@ -2,6 +2,8 @@
 
 use serde_json::{json, Value};
 
+use crate::domain::EvidenceType;
+
 pub fn lane_plan_schema() -> Value {
     json!({
         "type": "object",
@@ -53,12 +55,52 @@ pub fn lane_synthesis_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["summary", "key_findings", "sources", "gaps"],
+        "required": ["summary", "claims", "conflicts", "sources", "gaps"],
         "properties": {
             "summary": { "type": "string", "description": "Concise synthesis of this lane's findings" },
-            "key_findings": { "type": "array", "items": { "type": "string" } },
-            "sources": { "type": "array", "items": source_digest_schema() },
-            "gaps": { "type": "array", "items": { "type": "string" } }
+            "claims": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["claim", "source_ids", "evidence_type", "caveat"],
+                    "properties": {
+                        "claim": { "type": "string", "description": "One specific, checkable statement, with its numbers, dates and conditions" },
+                        "source_ids": source_ids_schema(),
+                        "evidence_type": {
+                            "type": "string",
+                            "enum": EvidenceType::ALL.map(|kind| kind.as_str())
+                        },
+                        "caveat": { "type": ["string", "null"], "description": "Limit on when the claim holds" }
+                    }
+                }
+            },
+            "conflicts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["topic", "positions", "source_ids"],
+                    "properties": {
+                        "topic": { "type": "string" },
+                        "positions": { "type": "array", "items": { "type": "string" }, "description": "What each side says, with its [S#] ids" },
+                        "source_ids": source_ids_schema()
+                    }
+                }
+            },
+            "sources": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["source_id", "notes"],
+                    "properties": {
+                        "source_id": { "type": "string", "description": "Source ID from a source card, e.g. S12" },
+                        "notes": { "type": "string", "description": "Why this source matters" }
+                    }
+                }
+            },
+            "gaps": { "type": "array", "items": { "type": "string" }, "description": "Questions the sources leave open" }
         }
     })
 }
@@ -67,13 +109,42 @@ pub fn review_synthesis_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["summary", "key_findings", "recommendation", "sources", "gaps"],
+        "required": ["executive_summary", "sections", "conflicts_and_caveats", "recommendation", "gaps"],
         "properties": {
-            "summary": { "type": "string", "description": "Concise synthesis of findings" },
-            "key_findings": { "type": "array", "items": { "type": "string" } },
+            "executive_summary": { "type": "string", "description": "Direct answer in a few sentences, with [S#] citations" },
+            "sections": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["heading", "body_markdown", "source_ids"],
+                    "properties": {
+                        "heading": { "type": "string" },
+                        "body_markdown": { "type": "string", "description": "Section text without a heading. Cite as [S#] directly after each claim" },
+                        "source_ids": source_ids_schema()
+                    }
+                }
+            },
+            "conflicts_and_caveats": { "type": "array", "items": { "type": "string" } },
             "recommendation": { "type": "string", "description": "Actionable conclusion, recommendation, or next step" },
-            "sources": { "type": "array", "items": source_digest_schema() },
             "gaps": { "type": "array", "items": { "type": "string" } }
+        }
+    })
+}
+
+pub fn citation_check_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["unsupported"],
+        "properties": {
+            "unsupported": {
+                "type": "array",
+                "items": { "type": "integer" },
+                "description": "Numbers of the statements that no cited passage supports"
+            }
         }
     })
 }
@@ -90,15 +161,10 @@ fn search_query_schema() -> Value {
     })
 }
 
-fn source_digest_schema() -> Value {
+fn source_ids_schema() -> Value {
     json!({
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["url", "title", "notes"],
-        "properties": {
-            "url": { "type": "string" },
-            "title": { "type": ["string", "null"] },
-            "notes": { "type": "string", "description": "Short notes about why this source matters" }
-        }
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Source IDs from the source cards, e.g. S12. Never URLs"
     })
 }

@@ -1,21 +1,26 @@
 //! Zero-recrawl follow-up memory loading, card ranking, and question answering.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
+use tracing::warn;
 
 use crate::config::Settings;
 use crate::constants::{
     FOLLOWUP_MEMORY_FILENAME, PODCAST_TRANSCRIPTS_FILENAME, YOUTUBE_TRANSCRIPTS_FILENAME,
 };
-use crate::domain::{FollowupMemory, PodcastTranscript, SourceCard, UrlStatus, YouTubeTranscript};
-use crate::llm::{
-    build_followup_answer_prompt, build_followup_answer_prompt_from_markdown, LlmRequest, LlmRunner,
+use crate::domain::{
+    FollowupMemory, PodcastTranscript, SourceCard, UrlRecord, UrlStatus, YouTubeTranscript,
 };
-use crate::pipeline::synthesis::pack_source_cards;
+use crate::llm::{build_followup_answer_prompt, LlmRequest, LlmRunner};
+use crate::pipeline::synthesis::{final_limits, pack_source_cards};
 use crate::storage::{find_url_artifact, resolve_stored_artifact_path, Storage};
-use crate::text::{build_source_card, score_source_card, tokenize_score_terms};
+use crate::text::{
+    build_source_card, distill_source_for_query, estimate_tokens, score_source_card,
+    tokenize_score_terms,
+};
 
 pub fn load_followup_memory(
     storage: &Storage,
@@ -28,8 +33,9 @@ pub fn load_followup_memory(
     let memory_file = run_dir.join(FOLLOWUP_MEMORY_FILENAME);
     if memory_file.exists() {
         let raw = fs::read_to_string(&memory_file)?;
-        if let Ok(memory) = serde_json::from_str::<FollowupMemory>(&raw) {
-            return Ok(memory);
+        match serde_json::from_str::<FollowupMemory>(&raw) {
+            Ok(memory) => return Ok(memory),
+            Err(err) => warn!("rebuilding unreadable follow-up memory: {err}"),
         }
     }
     rebuild_followup_memory(
@@ -97,6 +103,53 @@ pub fn rank_followup_source_cards(
     ranked
 }
 
+/// Replace each card's text with the passages of the stored page that answer `question`.
+/// A card keeps its saved text when the page is no longer on disk.
+pub fn refresh_cards_for_question(
+    memory: &FollowupMemory,
+    storage: &Storage,
+    run_dir: &Path,
+    question: &str,
+    settings: &Settings,
+) -> Result<FollowupMemory> {
+    let stored_paths: HashMap<String, PathBuf> = storage
+        .list_run_urls(&memory.run_id, Some(UrlStatus::Fetched))?
+        .into_iter()
+        .filter_map(|record| {
+            let path = stored_markdown_path(storage, run_dir, &record)?;
+            Some((record.url, path))
+        })
+        .collect();
+    let mut refreshed = memory.clone();
+    for card in &mut refreshed.source_cards {
+        let Some(raw) = stored_paths
+            .get(&card.url)
+            .and_then(|path| fs::read_to_string(path).ok())
+        else {
+            continue;
+        };
+        let text =
+            distill_source_for_query(&raw, question, &memory.prompt, settings.evidence_max_chars);
+        if !text.is_empty() {
+            card.distilled_text = text;
+        }
+    }
+    Ok(refreshed)
+}
+
+fn stored_markdown_path(storage: &Storage, run_dir: &Path, record: &UrlRecord) -> Option<PathBuf> {
+    record
+        .markdown_path
+        .as_deref()
+        .and_then(|p| {
+            resolve_stored_artifact_path(p, run_dir, Some("markdown"), Some(storage.db_path()))
+        })
+        .or_else(|| {
+            let title = record.title.as_deref();
+            find_url_artifact(&run_dir.join("markdown"), &record.url, ".md", title)
+        })
+}
+
 pub async fn answer_followup_question(
     memory: &FollowupMemory,
     question: &str,
@@ -107,10 +160,8 @@ pub async fn answer_followup_question(
     let ranked = rank_followup_source_cards(memory, question, settings);
     let packed = pack_source_cards(
         &ranked,
-        |cards_md| build_followup_answer_prompt_from_markdown(memory, question, cards_md),
-        settings.synthesis_final_target_tokens,
-        settings.synthesis_final_hard_max_tokens,
-        settings.synthesis_final_max_sources,
+        estimate_tokens(&build_followup_answer_prompt(memory, question, &[])),
+        final_limits(settings),
         settings,
     );
     let prompt = build_followup_answer_prompt(memory, question, &packed);
@@ -131,18 +182,8 @@ fn rebuild_followup_memory(
 ) -> Result<FollowupMemory> {
     let url_records = storage.list_run_urls(run_id, Some(UrlStatus::Fetched))?;
     let mut cards = Vec::new();
-    let markdown_dir = run_dir.join("markdown");
     for record in url_records {
-        let md_path = record
-            .markdown_path
-            .as_deref()
-            .and_then(|p| {
-                resolve_stored_artifact_path(p, run_dir, Some("markdown"), Some(storage.db_path()))
-            })
-            .or_else(|| {
-                find_url_artifact(&markdown_dir, &record.url, ".md", record.title.as_deref())
-            });
-        let Some(md_path) = md_path else {
+        let Some(md_path) = stored_markdown_path(storage, run_dir, &record) else {
             continue;
         };
         let raw = fs::read_to_string(md_path).unwrap_or_default();

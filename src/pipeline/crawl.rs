@@ -65,7 +65,7 @@ impl PageText {
     }
 
     fn from_html(reader: PageReader, html: String, task: &UrlTask) -> Result<Self> {
-        let extracted = html_to_markdown(&html, &task.url, Some(&task.source_query))?;
+        let extracted = html_to_markdown(&html, &task.url)?;
         Ok(Self {
             reader,
             markdown: extracted.markdown,

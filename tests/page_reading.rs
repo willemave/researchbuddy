@@ -26,9 +26,11 @@ impl LlmRunner for PlannedLanes {
         let message = if req.prompt.contains("Design research lanes") {
             json!({ "lanes": self.0 })
         } else {
+            // Fields of both the lane and the final schema.
             json!({
-                "summary": "s", "key_findings": ["f"], "recommendation": "r",
-                "sources": [], "gaps": []
+                "summary": "s", "claims": [], "conflicts": [], "sources": [],
+                "executive_summary": "e", "sections": [], "conflicts_and_caveats": [],
+                "recommendation": "r", "gaps": []
             })
         };
         Ok(LlmResponse {

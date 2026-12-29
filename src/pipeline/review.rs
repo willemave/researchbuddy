@@ -17,22 +17,20 @@ use crate::constants::{
     FOLLOWUP_MEMORY_FILENAME, PODCAST_TRANSCRIPTS_FILENAME, YOUTUBE_TRANSCRIPTS_FILENAME,
 };
 use crate::domain::{
-    FollowupMemory, LaneResult, LaneSpec, PodcastTranscript, ResearchMode, ReviewRunRequest,
-    ReviewRunResult, ReviewRunStats, RunPaths, RunRecord, RunStatus, SourceCard, UrlTask,
-    UsageSnapshot, UsageTracker, YouTubeTranscript,
+    FollowupMemory, LaneSpec, PodcastTranscript, ResearchMode, ReviewRunRequest, ReviewRunResult,
+    ReviewRunStats, RunPaths, RunRecord, RunStatus, SourceCard, UsageSnapshot, UsageTracker,
+    YouTubeTranscript,
 };
-use crate::llm::{
-    build_lane_synthesis_prompt, build_transcript_summary_prompt, LlmRequest, LlmRunner, ModelTier,
-};
+use crate::llm::{build_transcript_summary_prompt, LlmRequest, LlmRunner, ModelTier};
+use crate::pipeline::evidence::EvidenceSet;
+use crate::pipeline::gap_closure::close_gaps;
 use crate::pipeline::lane::{lane_targets_hn, lane_targets_reddit, run_lane, LaneJob};
 use crate::pipeline::planning::plan_lanes;
 use crate::pipeline::reporter::RunReporter;
 use crate::pipeline::search_state::{
     search_result_request_size, web_search, SharedSearchState, WebSearch,
 };
-use crate::pipeline::synthesis::{
-    pack_source_cards, run_hierarchical_synthesis, LaneContextPacket,
-};
+use crate::pipeline::synthesis::{synthesize_lanes, synthesize_report, SynthesisCtx};
 use crate::pipeline::telemetry::TelemetryLog;
 use crate::providers::browser::{build_http_client, BrowserFetcher, LazyChromiumFetcher};
 use crate::providers::media::{
@@ -40,8 +38,8 @@ use crate::providers::media::{
     youtube::transcribe_youtube_videos_with_timeout,
 };
 use crate::providers::search::SearchProvider;
-use crate::storage::{build_run_paths, find_url_artifact, Storage};
-use crate::text::{build_source_card, clip_chars, resolve_research_profile, ResearchProfile};
+use crate::storage::{build_run_paths, Storage};
+use crate::text::{clip_chars, resolve_research_profile, ResearchProfile};
 
 /// Everything one run shares across its lanes, page reads and searches.
 pub(crate) struct RunCtx<'a> {
@@ -322,51 +320,61 @@ async fn execute_review_pipeline(
                         && !any_lane_targets_reddit
                         && idx == 0,
                     hn_fallback: profile.use_hn_search && !any_lane_targets_hn && idx == 0,
+                    refinement_rounds: deps.settings.refinement_rounds,
                 };
                 run_lane(&ctx, job)
             });
     let lane_results = join_all(lane_futs).await;
 
-    // Build source cards once and attach full cross-lane discovery provenance.
-    let (lane_packets, all_source_cards) = build_lane_context_packets(
-        &request.prompt,
-        &lane_results,
-        &run_paths.markdown,
-        &youtube_transcripts,
-        &podcast_transcripts,
-        profile,
-        &deps.settings,
-        Some(&ctx.searches),
+    let mut evidence = EvidenceSet::default();
+    for lane in &lane_results {
+        evidence.add_lane(&ctx, lane);
+    }
+    evidence.add_transcripts(
+        &ctx,
+        "Video Evidence",
+        "Supplementary evidence from YouTube transcripts",
+        youtube_transcripts
+            .iter()
+            .map(|t| (t.url.as_str(), t.title.as_deref(), t.transcript.as_str())),
     );
-    let raw_fallback = if lane_packets.is_empty() {
-        build_raw_synthesis_context(
-            &lane_results,
-            &run_paths.markdown,
-            &youtube_transcripts,
-            &podcast_transcripts,
-        )
-    } else {
-        String::new()
-    };
-
-    if lane_packets.is_empty() && raw_fallback.trim().is_empty() {
+    evidence.add_transcripts(
+        &ctx,
+        "Podcast Evidence",
+        "Supplementary evidence from podcast transcripts",
+        podcast_transcripts
+            .iter()
+            .map(|t| (t.url.as_str(), t.title.as_deref(), t.transcript.as_str())),
+    );
+    if evidence.is_empty() {
         if let Some(sample) = ctx.searches.total_failure() {
             bail!("{sample}; withholding unsupported synthesis");
         }
         bail!("no evidence could be retrieved from search or media sources; withholding unsupported synthesis");
     }
 
-    let synthesis_markdown = run_hierarchical_synthesis(
-        &request.prompt,
-        &lane_packets,
-        &raw_fallback,
+    let synthesis = SynthesisCtx {
+        prompt: &request.prompt,
         profile,
-        &deps.settings,
-        deps.llm.clone(),
-        Some(usage_tracker),
-        request.sub_agent_model.as_deref(),
-    )
-    .await?;
+        settings: &deps.settings,
+        llm: deps.llm.as_ref(),
+        usage: Some(usage_tracker),
+        model_override: request.sub_agent_model.as_deref(),
+    };
+    evidence.number_sources();
+    let mut summaries = synthesize_lanes(synthesis, evidence.packets(&ctx, 0)).await?;
+    if deps.settings.synthesis_gap_closure_enabled {
+        let first_new = evidence.lanes.len();
+        if let Some(lane) = close_gaps(&ctx, synthesis, &summaries).await {
+            evidence.add_lane(&ctx, &lane);
+            evidence.number_sources();
+            summaries.extend(synthesize_lanes(synthesis, evidence.packets(&ctx, first_new)).await?);
+        }
+    }
+    if summaries.is_empty() {
+        bail!("no source fits the synthesis token limits; withholding unsupported synthesis");
+    }
+    let synthesis_markdown = synthesize_report(synthesis, summaries).await?;
 
     info!("Synthesis complete");
 
@@ -378,7 +386,7 @@ async fn execute_review_pipeline(
         run_id,
         &request.prompt,
         &synthesis_markdown,
-        all_source_cards,
+        evidence.into_cards(),
         &youtube_transcripts,
         &podcast_transcripts,
     )?;
@@ -670,233 +678,6 @@ pub fn allocate_search_query_budgets(
     budgets
 }
 
-fn build_raw_synthesis_context(
-    lane_results: &[LaneResult],
-    markdown_dir: &Path,
-    youtube_transcripts: &[YouTubeTranscript],
-    podcast_transcripts: &[PodcastTranscript],
-) -> String {
-    let mut parts = Vec::new();
-    for lane in lane_results {
-        let mut lane_docs = Vec::new();
-        for task in &lane.url_tasks {
-            let Some(path) =
-                find_url_artifact(markdown_dir, &task.url, ".md", task.title.as_deref())
-            else {
-                continue;
-            };
-            let raw = fs::read_to_string(path).unwrap_or_default();
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let title = task.title.as_deref().unwrap_or("(untitled)");
-            lane_docs.push(format!("## {title}\nURL: {}\n\n{trimmed}\n", task.url));
-        }
-        if !lane_docs.is_empty() {
-            parts.push(format!("# Lane: {}\n{}\n", lane.lane_name, lane.goal));
-            parts.extend(lane_docs);
-        }
-    }
-    let yt_docs: Vec<String> = youtube_transcripts
-        .iter()
-        .filter(|v| !v.transcript.trim().is_empty())
-        .map(|v| {
-            format!(
-                "## {}\nURL: {}\n\n{}\n",
-                v.title.as_deref().unwrap_or("(untitled)"),
-                v.url,
-                v.transcript.trim()
-            )
-        })
-        .collect();
-    if !yt_docs.is_empty() {
-        parts.push("# Video Transcripts\n".to_string());
-        parts.extend(yt_docs);
-    }
-    let pod_docs: Vec<String> = podcast_transcripts
-        .iter()
-        .filter(|p| !p.transcript.trim().is_empty())
-        .map(|p| {
-            format!(
-                "## {}\nURL: {}\n\n{}\n",
-                p.title.as_deref().unwrap_or("(untitled)"),
-                p.url,
-                p.transcript.trim()
-            )
-        })
-        .collect();
-    if !pod_docs.is_empty() {
-        parts.push("# Podcast Transcripts\n".to_string());
-        parts.extend(pod_docs);
-    }
-    parts.join("\n")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_lane_context_packets(
-    prompt: &str,
-    lane_results: &[LaneResult],
-    markdown_dir: &Path,
-    youtube_transcripts: &[YouTubeTranscript],
-    podcast_transcripts: &[PodcastTranscript],
-    profile: &ResearchProfile,
-    settings: &Settings,
-    shared_state: Option<&SharedSearchState>,
-) -> (Vec<LaneContextPacket>, Vec<SourceCard>) {
-    let mut packets = Vec::new();
-    let mut all_cards = Vec::new();
-    for lane in lane_results {
-        let cards = build_source_cards_for_lane(
-            prompt,
-            &lane.lane_name,
-            &lane.goal,
-            markdown_dir,
-            &lane.url_tasks,
-            settings.evidence_max_chars,
-            shared_state,
-        );
-        all_cards.extend(cards.iter().cloned());
-        let packed = pack_source_cards(
-            &cards,
-            |cards_md| {
-                build_lane_synthesis_prompt(prompt, &lane.lane_name, &lane.goal, cards_md, profile)
-            },
-            settings.synthesis_merge_target_tokens,
-            settings.synthesis_merge_hard_max_tokens,
-            settings.synthesis_merge_max_sources,
-            settings,
-        );
-        if !packed.is_empty() {
-            packets.push(LaneContextPacket {
-                lane_name: lane.lane_name.clone(),
-                lane_goal: lane.goal.clone(),
-                cards: packed,
-            });
-        }
-    }
-
-    let yt_cards: Vec<SourceCard> = youtube_transcripts
-        .iter()
-        .filter_map(|t| {
-            build_source_card(
-                prompt,
-                "Video Evidence",
-                "Supplementary evidence from YouTube transcripts",
-                &t.url,
-                t.title.as_deref(),
-                &t.transcript,
-                None,
-                settings.evidence_max_chars,
-            )
-        })
-        .collect();
-    all_cards.extend(yt_cards.iter().cloned());
-    if !yt_cards.is_empty() {
-        let packed = pack_source_cards(
-            &yt_cards,
-            |md| {
-                build_lane_synthesis_prompt(
-                    prompt,
-                    "Video Evidence",
-                    "Supplementary evidence from YouTube transcripts",
-                    md,
-                    profile,
-                )
-            },
-            settings.synthesis_merge_target_tokens,
-            settings.synthesis_merge_hard_max_tokens,
-            settings.synthesis_merge_max_sources,
-            settings,
-        );
-        if !packed.is_empty() {
-            packets.push(LaneContextPacket {
-                lane_name: "Video Evidence".to_string(),
-                lane_goal: "Supplementary evidence from YouTube transcripts".to_string(),
-                cards: packed,
-            });
-        }
-    }
-
-    let pod_cards: Vec<SourceCard> = podcast_transcripts
-        .iter()
-        .filter_map(|t| {
-            build_source_card(
-                prompt,
-                "Podcast Evidence",
-                "Supplementary evidence from podcast transcripts",
-                &t.url,
-                t.title.as_deref(),
-                &t.transcript,
-                None,
-                settings.evidence_max_chars,
-            )
-        })
-        .collect();
-    all_cards.extend(pod_cards.iter().cloned());
-    if !pod_cards.is_empty() {
-        let packed = pack_source_cards(
-            &pod_cards,
-            |md| {
-                build_lane_synthesis_prompt(
-                    prompt,
-                    "Podcast Evidence",
-                    "Supplementary evidence from podcast transcripts",
-                    md,
-                    profile,
-                )
-            },
-            settings.synthesis_merge_target_tokens,
-            settings.synthesis_merge_hard_max_tokens,
-            settings.synthesis_merge_max_sources,
-            settings,
-        );
-        if !packed.is_empty() {
-            packets.push(LaneContextPacket {
-                lane_name: "Podcast Evidence".to_string(),
-                lane_goal: "Supplementary evidence from podcast transcripts".to_string(),
-                cards: packed,
-            });
-        }
-    }
-
-    (packets, all_cards)
-}
-
-fn build_source_cards_for_lane(
-    prompt: &str,
-    lane_name: &str,
-    lane_goal: &str,
-    markdown_dir: &Path,
-    url_tasks: &[UrlTask],
-    evidence_max_chars: usize,
-    shared_state: Option<&SharedSearchState>,
-) -> Vec<SourceCard> {
-    url_tasks
-        .iter()
-        .filter_map(|task| {
-            let path = find_url_artifact(markdown_dir, &task.url, ".md", task.title.as_deref())?;
-            let raw = fs::read_to_string(path).ok()?;
-            let mut card = build_source_card(
-                prompt,
-                lane_name,
-                lane_goal,
-                &task.url,
-                task.title.as_deref(),
-                &raw,
-                Some(&task.source_query),
-                evidence_max_chars,
-            )?;
-            let merged = shared_state
-                .map(|st| st.discoveries_for(&task.url))
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| task.discoveries.clone());
-            card.discoveries = merged;
-            Some(card)
-        })
-        .collect()
-}
-
 fn persist_followup_artifacts(
     run_dir: &Path,
     run_id: &str,
@@ -967,7 +748,6 @@ fn log_usage_snapshot(snapshot: &UsageSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::url_to_filename;
 
     #[test]
     fn allocates_lane_and_search_budgets_fairly() {
@@ -992,84 +772,5 @@ mod tests {
 
         let search_budgets = allocate_search_query_budgets(&allocated, 7, 5);
         assert_eq!(search_budgets.iter().sum::<usize>(), 7);
-    }
-
-    #[test]
-    fn preserves_full_discovery_provenance_in_followup_memory() {
-        use crate::retrieval::Discovery;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let md_dir = tmp.path().join("markdown");
-        fs::create_dir_all(&md_dir).unwrap();
-        let url = "https://appliances.test/bosch-800";
-        let title = Some("Bosch 800 Review");
-        let md_path = md_dir.join(url_to_filename(url, ".md", title));
-        fs::write(
-            &md_path,
-            "Measured at 42 dB over 100 apartment wash cycles.\nHowever, wide bowls can catch on lower tines.\nWe recommend Bosch 800 for quiet kitchens.",
-        )
-        .unwrap();
-
-        let discoveries = vec![
-            Discovery {
-                provider: "exa".into(),
-                query: "Bosch 800 decibel measurement".into(),
-                rank: 1,
-                lane: Some("Acoustics".into()),
-            },
-            Discovery {
-                provider: "exa".into(),
-                query: "Bosch 800 quiet apartment review".into(),
-                rank: 2,
-                lane: Some("Acoustics".into()),
-            },
-        ];
-
-        let lane_results = vec![LaneResult {
-            lane_name: "Acoustics".into(),
-            goal: "Measure decibels".into(),
-            url_tasks: vec![UrlTask {
-                url: url.into(),
-                title: title.map(ToOwned::to_owned),
-                source_query: "Bosch 800 decibel measurement".into(),
-                lane_name: "Acoustics".into(),
-                provider_name: Some("exa".into()),
-                provider_markdown: None,
-                provider_html: None,
-                provider_snippet: None,
-                fused_score: 0.032,
-                discoveries: discoveries.clone(),
-            }],
-        }];
-
-        let settings = Settings::from_env_map(&std::collections::HashMap::new());
-        let profile = resolve_research_profile("best quiet dishwasher", None);
-        let (_, cards) = build_lane_context_packets(
-            "best quiet dishwasher",
-            &lane_results,
-            &md_dir,
-            &[],
-            &[],
-            &profile,
-            &settings,
-            None,
-        );
-        persist_followup_artifacts(
-            tmp.path(),
-            "run-prov",
-            "best quiet dishwasher",
-            "# Research Synthesis\nSummary",
-            cards,
-            &[],
-            &[],
-        )
-        .unwrap();
-
-        let raw = fs::read_to_string(tmp.path().join(FOLLOWUP_MEMORY_FILENAME)).unwrap();
-        let loaded: FollowupMemory = serde_json::from_str(&raw).unwrap();
-        assert_eq!(loaded.source_cards.len(), 1);
-        assert_eq!(loaded.source_cards[0].discoveries.len(), 2);
-        assert_eq!(loaded.source_cards[0].discoveries[0].rank, 1);
-        assert_eq!(loaded.source_cards[0].discoveries[1].rank, 2);
     }
 }

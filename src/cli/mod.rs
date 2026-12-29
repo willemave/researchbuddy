@@ -33,7 +33,8 @@ use crate::domain::{
 };
 use crate::llm::{LlmRunner, LocalHarnessRunner};
 use crate::pipeline::{
-    answer_followup_question, load_followup_memory, run_review, ReviewDeps, StdoutReporter,
+    answer_followup_question, load_followup_memory, refresh_cards_for_question, run_review,
+    ReviewDeps, StdoutReporter,
 };
 use crate::providers::browser::build_http_client;
 use crate::providers::media::{
@@ -795,6 +796,7 @@ async fn handle_followup(
         &synthesis_md,
         settings,
     )?;
+    let memory = refresh_cards_for_question(&memory, storage, &run_dir, &question, settings)?;
 
     println!(
         "Running follow-up answer for: \"{}\"",

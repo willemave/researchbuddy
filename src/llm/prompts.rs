@@ -7,9 +7,9 @@ pub const LANE_PLANNER_SYSTEM_PROMPT: &str = "You are a research planner. Break 
 
 pub const LANE_REFINER_SYSTEM_PROMPT: &str = "You are refining search queries for a specific research lane. Use the evidence snippets to propose 2-4 new, high-signal queries that expand coverage. Focus on evidence gaps, counterpoints, and richer source types. Avoid ecommerce storefronts, avoid brittle site: filters, and do not repeat existing queries. Overgenerate enough candidates that a later semantic dedupe pass can remove near-duplicates without losing distribution.";
 
-pub const LANE_SYNTHESIZER_SYSTEM_PROMPT: &str = "You synthesize one research lane into a dense evidence summary. Use only the provided source cards. Preserve caveats, conflicts, and source URLs.";
+pub const LANE_SYNTHESIZER_SYSTEM_PROMPT: &str = "You synthesize one research lane into a dense evidence summary. Use only the provided source cards. Preserve caveats and conflicts, and tie every claim to the Source IDs that support it.";
 
-pub const FINAL_SYNTHESIZER_SYSTEM_PROMPT: &str = "You synthesize grounded research into a concise answer. Use only the provided research summary material and evidence appendix. Keep it tight, pragmatic, and clear about uncertainty. Always include source URLs.";
+pub const FINAL_SYNTHESIZER_SYSTEM_PROMPT: &str = "You synthesize grounded research into a clear report. Use only the provided research summary material and evidence appendix. Be specific, pragmatic, and clear about uncertainty. Cite sources only as [S#], using the given Source IDs.";
 
 pub const FOLLOWUP_ANSWER_SYSTEM_PROMPT: &str = "You answer follow-up questions for an existing ResearchBuddy research run. Use only the stored synthesis and stored source cards that are provided. Do not browse, search, or invent facts. If the evidence is incomplete, say so clearly. Cite source URLs explicitly in the answer.";
 
@@ -62,7 +62,12 @@ pub fn build_lane_synthesis_prompt(
     format!(
         "{LANE_SYNTHESIZER_SYSTEM_PROMPT}\n\n\
          You are given distilled source cards for a single lane. Produce a dense lane \
-         summary, the strongest findings, top supporting sources, and any gaps or conflicts.\n\n\
+         summary, the claims the cards support, the top sources, and any conflicts and gaps.\n\
+         - Give each claim the Source IDs (such as S12) of the cards that state it. Leave out a \
+         claim that no card states.\n\
+         - Keep numbers, dates, versions and test conditions as the card gives them.\n\
+         - Report disagreements as conflicts instead of averaging them.\n\
+         - Cards that share a Work ID are one source. Do not count them as separate support.\n\n\
          Research mode: {}\n\
          Mode guidance: {}\n\
          User prompt: {prompt}\n\
@@ -89,7 +94,7 @@ pub fn build_merge_synthesis_prompt(
         "{LANE_SYNTHESIZER_SYSTEM_PROMPT}\n\n\
          You are given multiple child summaries from the same research tree plus supporting \
          evidence cards. Merge them into one denser intermediate summary. Deduplicate repeated \
-         claims, preserve the strongest caveats and conflicts, and keep source URLs.\n\n\
+         claims, preserve the strongest caveats and conflicts, and keep the Source IDs of every claim.\n\n\
          Research mode: {}\n\
          Mode guidance: {}\n\
          User prompt: {prompt}\n\
@@ -115,7 +120,14 @@ pub fn build_final_synthesis_prompt(
         "{FINAL_SYNTHESIZER_SYSTEM_PROMPT}\n\n\
          You are given compact research summary material plus a supporting evidence appendix. \
          The summary material may be a merged synthesis or a short set of lane summaries. \
-         Produce a tight synthesis with a clear bottom line and cite sources explicitly by URL.\n\n\
+         \n\n\
+         Write the report in the sections that suit this question and mode, such as a comparison, \
+         a method, or a timeline. Use a Markdown table when readers will compare options.\n\
+         - Put [S#] directly after each factual claim, using only the given Source IDs.\n\
+         - Do not write URLs and do not add a source list. Links and sources are added for you.\n\
+         - Prefer the evidence passages over the summaries when they differ.\n\
+         - Say when a claim rests on one source, on old evidence or on personal reports.\n\
+         - Put disagreements between sources in conflicts_and_caveats, with both sides cited.\n\n\
          Research mode: {}\n\
          Mode guidance: {}\n\n\
          Prompt: {prompt}\n\n\
@@ -135,20 +147,12 @@ pub fn build_followup_answer_prompt(
     } else {
         format_source_cards(source_cards)
     };
-    build_followup_answer_prompt_from_markdown(memory, question, &cards_markdown)
-}
-
-pub fn build_followup_answer_prompt_from_markdown(
-    memory: &FollowupMemory,
-    question: &str,
-    source_cards_markdown: &str,
-) -> String {
     format!(
         "{FOLLOWUP_ANSWER_SYSTEM_PROMPT}\n\n\
          Original prompt:\n{}\n\n\
          Current follow-up question:\n{question}\n\n\
          Saved synthesis:\n{}\n\n\
-         Relevant source cards:\n{source_cards_markdown}\n\n\
+         Relevant source cards:\n{cards_markdown}\n\n\
          Answer the follow-up directly. Include a short 'Sources' section listing the URLs you used. \
          If the saved material does not support the answer, say what is missing.",
         memory.prompt, memory.synthesis_markdown
@@ -180,5 +184,27 @@ pub fn build_pdf_summary_prompt(pdf_text: &str, source_url: &str) -> String {
          claims, context, evidence, and cautions.\n\
          Source URL: {source_url}\n\n\
          PDF text:\n{pdf_text}"
+    )
+}
+
+pub fn build_citation_check_prompt(statements: &str, passages: &str) -> String {
+    format!(
+        "You check citations in a research report. For each numbered statement, compare it with \
+         the passages of the sources it cites. List a statement's number only when none of its \
+         cited passages supports it, or when one contradicts it. Paraphrase and rounding are \
+         fine. The passages are excerpts, so do not list a statement only for lacking detail.\n\n\
+         Statements:\n{statements}\n\n\
+         Cited passages:\n{passages}"
+    )
+}
+
+pub fn build_gap_closure_prompt(prompt: &str, lane_summaries: &str, max_queries: usize) -> String {
+    format!(
+        "You plan the last searches of a research run. Read the lane summaries and their gaps. \
+         Propose up to {max_queries} search queries for the gaps that would most change the \
+         answer. Skip gaps that another lane already covers and gaps that a web search cannot \
+         close.\n\n\
+         Prompt: {prompt}\n\n\
+         Lane summaries:\n{lane_summaries}"
     )
 }

@@ -205,30 +205,83 @@ pub struct LaneRefinement {
     pub queries: Vec<SearchQuery>,
 }
 
+/// What kind of support a claim has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceType {
+    Measurement,
+    OfficialRecord,
+    FirsthandReport,
+    ExpertAnalysis,
+    SecondaryReport,
+}
+
+impl EvidenceType {
+    pub const ALL: [Self; 5] = [
+        Self::Measurement,
+        Self::OfficialRecord,
+        Self::FirsthandReport,
+        Self::ExpertAnalysis,
+        Self::SecondaryReport,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Measurement => "measurement",
+            Self::OfficialRecord => "official_record",
+            Self::FirsthandReport => "firsthand_report",
+            Self::ExpertAnalysis => "expert_analysis",
+            Self::SecondaryReport => "secondary_report",
+        }
+    }
+}
+
+/// One statement tied to the `S#` ids of the sources that support it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceDigest {
-    pub url: String,
+pub struct Claim {
+    pub claim: String,
+    pub source_ids: Vec<String>,
+    pub evidence_type: EvidenceType,
     #[serde(default)]
-    pub title: Option<String>,
+    pub caveat: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceConflict {
+    pub topic: String,
+    pub positions: Vec<String>,
+    pub source_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceNote {
+    pub source_id: String,
     pub notes: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaneSynthesis {
     pub summary: String,
-    pub key_findings: Vec<String>,
-    pub sources: Vec<SourceDigest>,
-    #[serde(default)]
+    pub claims: Vec<Claim>,
+    pub conflicts: Vec<SourceConflict>,
+    pub sources: Vec<SourceNote>,
     pub gaps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReportSection {
+    pub heading: String,
+    pub body_markdown: String,
+    pub source_ids: Vec<String>,
+}
+
+/// The final report before citations are linked. It has no source list: that is generated.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewSynthesis {
-    pub summary: String,
-    pub key_findings: Vec<String>,
+    pub executive_summary: String,
+    pub sections: Vec<ReportSection>,
+    pub conflicts_and_caveats: Vec<String>,
     pub recommendation: String,
-    pub sources: Vec<SourceDigest>,
-    #[serde(default)]
     pub gaps: Vec<String>,
 }
 
@@ -247,6 +300,8 @@ pub struct UrlTask {
     pub provider_html: Option<String>,
     #[serde(default)]
     pub provider_snippet: Option<String>,
+    #[serde(default)]
+    pub published_date: Option<String>,
     #[serde(default)]
     pub fused_score: f64,
     #[serde(default)]
@@ -274,9 +329,32 @@ pub struct SourceCard {
     pub relevance_score: i32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discoveries: Vec<crate::retrieval::Discovery>,
+    // Runs stored before these fields existed load as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published_date: Option<String>,
+    /// Shared by different URLs of one underlying work, such as a paper's abstract and PDF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    /// `S1..Sn`, the id prompts and reports cite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<String>,
 }
 
 impl SourceCard {
+    /// Lanes whose searches found this source, or the card's own lane when none was recorded.
+    pub fn discovery_lanes(&self) -> Vec<&str> {
+        let mut lanes: Vec<&str> = Vec::new();
+        for lane in self.discoveries.iter().filter_map(|d| d.lane.as_deref()) {
+            if !lanes.contains(&lane) {
+                lanes.push(lane);
+            }
+        }
+        if lanes.is_empty() {
+            lanes.push(&self.lane_name);
+        }
+        lanes
+    }
+
     pub fn value_density(&self) -> f64 {
         self.relevance_score as f64 / (self.distilled_text.chars().count().max(200) as f64)
     }

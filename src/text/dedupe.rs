@@ -283,61 +283,39 @@ pub fn mmr_rank_texts(
     let scale = if max_rel > 0.0 { max_rel } else { 1.0 };
     let norm_rel: Vec<f64> = relevance_scores.iter().map(|&s| s / scale).collect();
 
+    // Highest similarity of each text to anything selected so far. Updating it after each pick
+    // needs one comparison per remaining text instead of one per remaining-selected pair.
+    let mut novelty_penalty = vec![0.0_f64; n];
     let mut selected: Vec<usize> = Vec::with_capacity(n);
     let mut remaining: Vec<usize> = (0..n).collect();
-
     while !remaining.is_empty() {
-        let best_pos = if selected.is_empty() {
-            remaining
-                .iter()
-                .enumerate()
-                .max_by(|(_, &a), (_, &b)| {
+        let is_first = selected.is_empty();
+        let score =
+            |idx: usize| lambda_mult * norm_rel[idx] - (1.0 - lambda_mult) * novelty_penalty[idx];
+        let best_pos = remaining
+            .iter()
+            .enumerate()
+            .max_by(|(_, &a), (_, &b)| {
+                if is_first {
                     norm_rel[a]
-                        .partial_cmp(&norm_rel[b])
-                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .total_cmp(&norm_rel[b])
                         .then_with(|| texts[a].len().cmp(&texts[b].len()))
-                })
-                .map(|(p, _)| p)
-                .unwrap_or(0)
-        } else {
-            remaining
-                .iter()
-                .enumerate()
-                .max_by(|(_, &a), (_, &b)| {
-                    let score_a = mmr_score(a, &selected, &vectors, &norm_rel, lambda_mult);
-                    let score_b = mmr_score(b, &selected, &vectors, &norm_rel, lambda_mult);
-                    score_a
-                        .partial_cmp(&score_b)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                        .then_with(|| {
-                            norm_rel[a]
-                                .partial_cmp(&norm_rel[b])
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                })
-                .map(|(p, _)| p)
-                .unwrap_or(0)
-        };
+                } else {
+                    score(a)
+                        .total_cmp(&score(b))
+                        .then_with(|| norm_rel[a].total_cmp(&norm_rel[b]))
+                }
+            })
+            .map_or(0, |(pos, _)| pos);
 
         let chosen = remaining.swap_remove(best_pos);
+        for &idx in &remaining {
+            novelty_penalty[idx] =
+                novelty_penalty[idx].max(sparse_cosine(&vectors[idx], &vectors[chosen]));
+        }
         selected.push(chosen);
     }
-
     selected
-}
-
-fn mmr_score(
-    idx: usize,
-    selected: &[usize],
-    vectors: &[SparseVec],
-    norm_rel: &[f64],
-    lambda_mult: f64,
-) -> f64 {
-    let novelty_penalty = selected
-        .iter()
-        .map(|&other| sparse_cosine(&vectors[idx], &vectors[other]))
-        .fold(0.0_f64, f64::max);
-    (lambda_mult * norm_rel[idx]) - ((1.0 - lambda_mult) * novelty_penalty)
 }
 
 #[cfg(test)]

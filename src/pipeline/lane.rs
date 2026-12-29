@@ -34,6 +34,7 @@ pub(crate) struct LaneJob {
     /// Search Reddit / Hacker News from this lane because no lane targets them.
     pub(crate) reddit_fallback: bool,
     pub(crate) hn_fallback: bool,
+    pub(crate) refinement_rounds: usize,
 }
 
 /// A search result this lane may read.
@@ -111,10 +112,16 @@ pub(crate) async fn run_lane(ctx: &RunCtx<'_>, job: LaneJob) -> LaneResult {
 impl LaneRun<'_> {
     async fn research(&mut self) -> StopReason {
         let settings = &self.ctx.deps.settings;
-        let seed_budget = seed_budget_for(self.url_budget, settings.seed_query_budget_ratio);
-        let seed_count = self
-            .searches_left
-            .min(settings.initial_search_queries_per_lane);
+        // Without refinement there is nothing to hold searches or URLs back for.
+        let (seed_budget, seed_count) = if self.job.refinement_rounds == 0 {
+            (self.url_budget, self.searches_left)
+        } else {
+            (
+                seed_budget_for(self.url_budget, settings.seed_query_budget_ratio),
+                self.searches_left
+                    .min(settings.initial_search_queries_per_lane),
+            )
+        };
         let seed_queries: Vec<SearchQuery> = self
             .job
             .lane
@@ -150,7 +157,7 @@ impl LaneRun<'_> {
         let targets = refinement_targets(self.url_budget);
         for (target, round) in targets
             .into_iter()
-            .take(ctx.deps.settings.refinement_rounds)
+            .take(self.job.refinement_rounds)
             .zip(1..)
         {
             if self.searches_left == 0 {
@@ -415,6 +422,7 @@ impl LaneRun<'_> {
                 provider_markdown: ranked.hit.markdown,
                 provider_html: ranked.hit.html,
                 provider_snippet: ranked.hit.snippet,
+                published_date: ranked.hit.published_date,
                 fused_score: ranked.fusion_score,
                 discoveries,
             },

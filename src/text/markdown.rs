@@ -1,7 +1,5 @@
 //! Native Rust HTML-to-Markdown pipeline using `dom_smoothie`, `html-to-markdown-rs`,
-//! and `scraper` metadata rescue with optional query-relevance pruning.
-
-use std::collections::HashSet;
+//! and `scraper` metadata rescue.
 
 use anyhow::{anyhow, Context, Result};
 use dom_smoothie::Readability;
@@ -43,25 +41,8 @@ pub struct ExtractedMarkdown {
     pub strategy: ExtractionStrategy,
 }
 
-pub fn html_to_markdown(
-    html: &str,
-    url: &str,
-    user_query: Option<&str>,
-) -> Result<ExtractedMarkdown> {
-    let candidate = extract_best_candidate(html, url)?;
-    let pruned = prune_markdown(&candidate.markdown, user_query);
-    let final_md = if pruned.trim().len() >= 120 {
-        pruned
-    } else {
-        candidate.markdown
-    };
-    Ok(ExtractedMarkdown {
-        markdown: final_md,
-        strategy: candidate.strategy,
-    })
-}
-
-pub fn extract_best_candidate(html: &str, url: &str) -> Result<ExtractedMarkdown> {
+/// The whole readable page. Passages are picked later, per question.
+pub fn html_to_markdown(html: &str, url: &str) -> Result<ExtractedMarkdown> {
     let readable = extract_readability_markdown(html, url).unwrap_or_default();
     let visible_words = word_count(&visible_text(&Html::parse_document(html)));
     let enough_words = if visible_words < MIN_VISIBLE_WORDS_FOR_FALLBACK {
@@ -198,46 +179,6 @@ fn select_meta_content(
     })
 }
 
-/// Light query-aware paragraph filtering for very long pages (keeps structure + relevant blocks).
-fn prune_markdown(markdown: &str, user_query: Option<&str>) -> String {
-    let trimmed = markdown.trim();
-    if trimmed.len() <= 12_000 {
-        return trimmed.to_string();
-    }
-    let Some(query) = user_query.map(str::trim).filter(|q| !q.is_empty()) else {
-        return trimmed.to_string();
-    };
-
-    let query_terms: HashSet<String> = query
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 3)
-        .map(ToOwned::to_owned)
-        .collect();
-    if query_terms.is_empty() {
-        return trimmed.to_string();
-    }
-
-    let blocks: Vec<&str> = trimmed.split("\n\n").collect();
-    let mut kept = Vec::new();
-    for (idx, block) in blocks.iter().enumerate() {
-        let is_heading = block.trim_start().starts_with('#');
-        if idx < 3 || is_heading {
-            kept.push(*block);
-            continue;
-        }
-        let lowered = block.to_ascii_lowercase();
-        let hits = query_terms
-            .iter()
-            .filter(|t| lowered.contains(t.as_str()))
-            .count();
-        if hits > 0 {
-            kept.push(*block);
-        }
-    }
-    kept.join("\n\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,8 +197,30 @@ mod tests {
                 <footer>Copyright 2026</footer>
             </body></html>
         "#;
-        let out = html_to_markdown(html, "https://example.com/bosch-800", None).unwrap();
+        let out = html_to_markdown(html, "https://example.com/bosch-800").unwrap();
         assert!(out.markdown.contains("42 dB"));
         assert!(out.markdown.contains("CrystalDry"));
+    }
+
+    #[test]
+    fn recovers_text_that_readability_drops_and_keeps_long_pages_whole() {
+        let rows: String = (0..60)
+            .map(|i| format!("<div><span><a href='/w{i}'>Wine {i} Volnay</a></span> <b>{i} USD at auction</b></div>"))
+            .collect();
+        let html = format!("<html><head><title>Lots</title></head><body><article><p>Lots open today.</p></article><section>{rows}</section></body></html>");
+        let out = html_to_markdown(&html, "https://example.com/lots").unwrap();
+        assert!(out.markdown.contains("59 USD at auction"), "{out:?}");
+
+        let paragraphs: String = (0..200)
+            .map(|i| {
+                format!(
+                    "<p>Paragraph {i} describes one more unrelated detail of the long report.</p>"
+                )
+            })
+            .collect();
+        let html =
+            format!("<html><body><article><h1>Report</h1>{paragraphs}</article></body></html>");
+        let out = html_to_markdown(&html, "https://example.com/report").unwrap();
+        assert!(out.markdown.contains("Paragraph 199 "));
     }
 }

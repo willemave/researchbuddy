@@ -1,11 +1,12 @@
-//! Hierarchical lane synthesis, merge tree, MMR card packing, and final synthesis formatting.
+//! Lane claims, merge tree, evidence packing and the final cited report.
 
-use std::sync::Arc;
+use std::collections::HashSet;
 
 use anyhow::Result;
-use futures_util::future::try_join_all;
-use tokio::sync::Semaphore;
-use tracing::info;
+use futures_util::stream::{self, StreamExt, TryStreamExt};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tracing::{info, warn};
 
 use crate::config::Settings;
 use crate::domain::{LaneSynthesis, ReviewSynthesis, SourceCard, UsageTracker};
@@ -14,10 +15,52 @@ use crate::llm::{
     lane_synthesis_schema, review_synthesis_schema, run_structured, LlmRequest, LlmRunner,
     ModelTier,
 };
+use crate::pipeline::citation_check::flag_unsupported_citations;
+use crate::pipeline::citations::{bind_and_verify_citations, SourceCatalog};
 use crate::text::{estimate_tokens, format_source_cards, mmr_rank_texts, ResearchProfile};
 
 const SYNTHESIS_CONCURRENCY: usize = 3;
+const MIN_SYNTHESIS_TIMEOUT_SECONDS: u64 = 240;
+const MAX_MERGE_DEPTH: usize = 8;
 
+/// What every synthesis call of a run needs.
+#[derive(Clone, Copy)]
+pub struct SynthesisCtx<'a> {
+    pub prompt: &'a str,
+    pub profile: &'a ResearchProfile,
+    pub settings: &'a Settings,
+    pub llm: &'a dyn LlmRunner,
+    pub usage: Option<&'a UsageTracker>,
+    pub model_override: Option<&'a str>,
+}
+
+impl SynthesisCtx<'_> {
+    pub(crate) async fn structured<T: DeserializeOwned>(
+        &self,
+        name: &str,
+        prompt: String,
+        schema: Value,
+        tier: ModelTier,
+    ) -> Result<T> {
+        let model = self
+            .model_override
+            .unwrap_or(&self.settings.synthesizer_model)
+            .to_string();
+        let mut req = LlmRequest::structured(prompt, Some(model.clone()), schema).with_tier(tier);
+        req.timeout_seconds = Some(
+            self.settings
+                .agent_timeout_seconds
+                .max(MIN_SYNTHESIS_TIMEOUT_SECONDS),
+        );
+        let (result, response) = run_structured(self.llm, req, name).await?;
+        if let Some(usage) = self.usage {
+            usage.add_llm(&response.usage, Some(&model));
+        }
+        Ok(result)
+    }
+}
+
+/// One lane's sources, ready to synthesize.
 #[derive(Debug, Clone)]
 pub struct LaneContextPacket {
     pub lane_name: String,
@@ -25,6 +68,7 @@ pub struct LaneContextPacket {
     pub cards: Vec<SourceCard>,
 }
 
+/// One lane's synthesis (or several merged), with every card its claims may cite.
 #[derive(Debug, Clone)]
 pub struct LaneSummaryPacket {
     pub lane_name: String,
@@ -39,11 +83,7 @@ pub fn ordered_source_cards(cards: &[SourceCard], settings: &Settings) -> Vec<So
         sorted.sort_by(|a, b| {
             b.relevance_score
                 .cmp(&a.relevance_score)
-                .then_with(|| {
-                    b.value_density()
-                        .partial_cmp(&a.value_density())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
+                .then_with(|| b.value_density().total_cmp(&a.value_density()))
                 .then_with(|| b.distilled_text.len().cmp(&a.distilled_text.len()))
         });
         return sorted;
@@ -51,89 +91,228 @@ pub fn ordered_source_cards(cards: &[SourceCard], settings: &Settings) -> Vec<So
 
     let texts: Vec<String> = cards
         .iter()
-        .map(|c| {
-            let mut s = String::new();
-            if let Some(ref t) = c.title {
-                s.push_str(t);
-                s.push('\n');
-            }
-            s.push_str(&c.distilled_text);
-            s
+        .map(|c| match &c.title {
+            Some(title) => format!("{title}\n{}", c.distilled_text),
+            None => c.distilled_text.clone(),
         })
         .collect();
     let scores: Vec<f64> = cards
         .iter()
         .map(|c| c.relevance_score as f64 + (c.value_density() * 40.0).min(8.0))
         .collect();
-    let order = mmr_rank_texts(
+    mmr_rank_texts(
         &texts,
         &scores,
         settings.semantic_card_mmr_lambda,
         settings.semantic_dedupe_enabled,
-    );
-    order.into_iter().map(|idx| cards[idx].clone()).collect()
+    )
+    .into_iter()
+    .map(|idx| cards[idx].clone())
+    .collect()
 }
 
-pub fn pack_source_cards<F>(
+#[derive(Debug, Clone, Copy)]
+pub struct PackLimits {
+    /// Stop adding optional cards here.
+    pub target_tokens: usize,
+    /// Never go above this.
+    pub hard_max_tokens: usize,
+    pub max_sources: usize,
+}
+
+struct Packer {
+    used_tokens: usize,
+    works: HashSet<String>,
+    cards: Vec<SourceCard>,
+}
+
+impl Packer {
+    fn new(prompt_tokens: usize) -> Self {
+        Self {
+            used_tokens: prompt_tokens,
+            works: HashSet::new(),
+            cards: Vec::new(),
+        }
+    }
+
+    fn try_add(&mut self, card: SourceCard, max_tokens: usize) -> bool {
+        // Two tokens cover the blank line between cards.
+        let cost = estimate_tokens(&format_source_cards(std::slice::from_ref(&card))) + 2;
+        if self.used_tokens + cost > max_tokens {
+            return false;
+        }
+        self.used_tokens += cost;
+        self.works.extend(card.work_id.clone());
+        self.cards.push(card);
+        true
+    }
+
+    /// Add varied cards, one per work, until the target is full.
+    fn fill(&mut self, cards: &[SourceCard], limits: PackLimits, settings: &Settings) {
+        for card in ordered_source_cards(cards, settings) {
+            if self.cards.len() >= limits.max_sources {
+                break;
+            }
+            let known_work = card
+                .work_id
+                .as_ref()
+                .is_some_and(|work| self.works.contains(work));
+            if known_work {
+                continue;
+            }
+            // One card may pass the target, so that a small budget still gets some evidence.
+            let max_tokens = if self.cards.is_empty() {
+                limits.hard_max_tokens
+            } else {
+                limits.target_tokens.min(limits.hard_max_tokens)
+            };
+            self.try_add(card, max_tokens);
+        }
+    }
+}
+
+/// Choose the cards that fit next to a prompt of `prompt_tokens`.
+pub fn pack_source_cards(
     cards: &[SourceCard],
-    prompt_builder: F,
-    max_target_tokens: usize,
-    max_hard_tokens: usize,
-    max_sources: usize,
+    prompt_tokens: usize,
+    limits: PackLimits,
     settings: &Settings,
-) -> Vec<SourceCard>
-where
-    F: Fn(&str) -> String,
-{
-    if cards.is_empty() || max_target_tokens == 0 || max_hard_tokens == 0 || max_sources == 0 {
-        return Vec::new();
+) -> Vec<SourceCard> {
+    let mut packer = Packer::new(prompt_tokens);
+    packer.fill(cards, limits, settings);
+    packer.cards
+}
+
+pub(crate) fn merge_limits(settings: &Settings) -> PackLimits {
+    PackLimits {
+        target_tokens: settings.synthesis_merge_target_tokens,
+        hard_max_tokens: settings.synthesis_merge_hard_max_tokens,
+        max_sources: settings.synthesis_merge_max_sources,
     }
-    let mut packed: Vec<SourceCard> = Vec::new();
-    for card in ordered_source_cards(cards, settings) {
-        if packed.len() >= max_sources {
-            break;
-        }
-        let mut candidate = packed.clone();
-        candidate.push(card);
-        let candidate_prompt = prompt_builder(&format_source_cards(&candidate));
-        let candidate_tokens = estimate_tokens(&candidate_prompt);
-        if candidate_tokens > max_hard_tokens {
-            continue;
-        }
-        if !packed.is_empty() && candidate_tokens > max_target_tokens {
-            continue;
-        }
-        packed = candidate;
+}
+
+pub(crate) fn final_limits(settings: &Settings) -> PackLimits {
+    PackLimits {
+        target_tokens: settings.synthesis_final_target_tokens,
+        hard_max_tokens: settings.synthesis_final_hard_max_tokens,
+        max_sources: settings.synthesis_final_max_sources,
     }
-    packed
+}
+
+/// Every id a claim or conflict cites, in order.
+fn referenced_ids(packets: &[LaneSummaryPacket]) -> Vec<&str> {
+    let mut ids: Vec<&str> = Vec::new();
+    for packet in packets {
+        let claims = packet.synthesis.claims.iter().map(|c| &c.source_ids);
+        let conflicts = packet.synthesis.conflicts.iter().map(|c| &c.source_ids);
+        for id in claims.chain(conflicts).flatten() {
+            if !ids.contains(&id.as_str()) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
+}
+
+fn unique_cards(packets: &[LaneSummaryPacket]) -> Vec<SourceCard> {
+    let mut seen = HashSet::new();
+    packets
+        .iter()
+        .flat_map(|p| &p.cards)
+        .filter(|card| seen.insert(card.source_id.as_deref().unwrap_or(&card.url)))
+        .cloned()
+        .collect()
+}
+
+/// Cards for the sources the packets cite, then the best others that fit.
+fn hydrate_evidence(
+    packets: &[LaneSummaryPacket],
+    prompt_tokens: usize,
+    limits: PackLimits,
+    settings: &Settings,
+) -> Vec<SourceCard> {
+    let referenced = referenced_ids(packets);
+    let is_referenced = |card: &SourceCard| matches!(&card.source_id, Some(id) if referenced.contains(&id.as_str()));
+    let (cited, others): (Vec<_>, Vec<_>) =
+        unique_cards(packets).into_iter().partition(is_referenced);
+
+    let mut packer = Packer::new(prompt_tokens);
+    let mut left_out = 0;
+    for card in ordered_source_cards(&cited, settings) {
+        if !packer.try_add(card, limits.hard_max_tokens) {
+            left_out += 1;
+        }
+    }
+    if left_out > 0 {
+        warn!("{left_out} cited sources did not fit the synthesis prompt");
+    }
+    packer.fill(&others, limits, settings);
+    packer.cards
 }
 
 pub fn format_summary_packet(packet: &LaneSummaryPacket) -> String {
+    let synthesis = &packet.synthesis;
     let mut parts = vec![
         format!("## {}", packet.lane_name),
         format!("Goal: {}", packet.lane_goal),
         String::new(),
-        format!("Summary: {}", packet.synthesis.summary),
-        String::new(),
-        "Key Findings:".to_string(),
+        format!("Summary: {}", synthesis.summary),
     ];
-    for f in &packet.synthesis.key_findings {
-        parts.push(format!("- {f}"));
-    }
-    parts.push(String::new());
-    parts.push("Top Sources:".to_string());
-    for s in &packet.synthesis.sources {
-        let label = s.title.as_deref().unwrap_or(&s.url);
-        parts.push(format!("- {label}: {} ({})", s.url, s.notes));
-    }
-    if !packet.synthesis.gaps.is_empty() {
-        parts.push(String::new());
-        parts.push("Gaps:".to_string());
-        for g in &packet.synthesis.gaps {
-            parts.push(format!("- {g}"));
+    let mut section = |heading: &str, lines: Vec<String>| {
+        if !lines.is_empty() {
+            parts.push(format!("\n{heading}:"));
+            parts.extend(lines);
         }
-    }
+    };
+    section(
+        "Claims",
+        synthesis
+            .claims
+            .iter()
+            .map(|c| {
+                let caveat = c
+                    .caveat
+                    .as_deref()
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| format!(" Caveat: {text}"))
+                    .unwrap_or_default();
+                let kind = c.evidence_type.as_str();
+                format!("- {} {} ({kind}){caveat}", c.claim, markers(&c.source_ids))
+            })
+            .collect(),
+    );
+    section(
+        "Conflicts",
+        synthesis
+            .conflicts
+            .iter()
+            .map(|c| {
+                let positions = c.positions.join(" | ");
+                format!("- {}: {positions} {}", c.topic, markers(&c.source_ids))
+            })
+            .collect(),
+    );
+    section(
+        "Top Sources",
+        synthesis
+            .sources
+            .iter()
+            .map(|s| format!("- [{}] {}", s.source_id, s.notes))
+            .collect(),
+    );
+    section(
+        "Gaps",
+        synthesis
+            .gaps
+            .iter()
+            .map(|gap| format!("- {gap}"))
+            .collect(),
+    );
     parts.join("\n").trim().to_string()
+}
+
+fn markers(ids: &[String]) -> String {
+    ids.iter().map(|id| format!("[{id}]")).collect()
 }
 
 pub fn format_child_summaries(packets: &[LaneSummaryPacket]) -> String {
@@ -144,412 +323,274 @@ pub fn format_child_summaries(packets: &[LaneSummaryPacket]) -> String {
         .join("\n\n")
 }
 
-pub fn format_evidence_appendix(cards: &[SourceCard]) -> String {
-    if cards.is_empty() {
-        return String::new();
+/// Drop ids the model made up, and claims left with no source.
+fn keep_known_sources(synthesis: &mut LaneSynthesis, cards: &[SourceCard]) {
+    let catalog = SourceCatalog::new(cards);
+    let before = synthesis.claims.len();
+    for claim in &mut synthesis.claims {
+        claim.source_ids = catalog.known_ids(&claim.source_ids);
     }
-    format!("# Evidence Appendix\n\n{}", format_source_cards(cards))
-}
-
-pub async fn synthesize_lane(
-    prompt: &str,
-    packet: &LaneContextPacket,
-    profile: &ResearchProfile,
-    settings: &Settings,
-    llm: &dyn LlmRunner,
-    usage_tracker: Option<&UsageTracker>,
-    model_override: Option<&str>,
-) -> Result<LaneSynthesis> {
-    let model = model_override
-        .unwrap_or(&settings.synthesizer_model)
-        .to_string();
-    let timeout = settings.agent_timeout_seconds.max(240);
-    let mut req = LlmRequest::structured(
-        build_lane_synthesis_prompt(
-            prompt,
-            &packet.lane_name,
-            &packet.lane_goal,
-            &format_source_cards(&packet.cards),
-            profile,
-        ),
-        Some(model.clone()),
-        lane_synthesis_schema(),
-    )
-    .with_tier(ModelTier::Fast);
-    req.timeout_seconds = Some(timeout);
-
-    let (result, response): (LaneSynthesis, _) = run_structured(llm, req, "LaneSynthesis").await?;
-    if let Some(tracker) = usage_tracker {
-        tracker.add_llm(&response.usage, Some(&model));
+    synthesis
+        .claims
+        .retain(|claim| !claim.source_ids.is_empty());
+    for conflict in &mut synthesis.conflicts {
+        conflict.source_ids = catalog.known_ids(&conflict.source_ids);
     }
-    Ok(result)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn synthesize_merge_node(
-    prompt: &str,
-    node_name: &str,
-    child_summaries_markdown: &str,
-    supporting_evidence_markdown: &str,
-    profile: &ResearchProfile,
-    settings: &Settings,
-    llm: &dyn LlmRunner,
-    usage_tracker: Option<&UsageTracker>,
-    model_override: Option<&str>,
-) -> Result<LaneSynthesis> {
-    let model = model_override
-        .unwrap_or(&settings.synthesizer_model)
-        .to_string();
-    let timeout = settings.agent_timeout_seconds.max(240);
-    let mut req = LlmRequest::structured(
-        build_merge_synthesis_prompt(
-            prompt,
-            node_name,
-            child_summaries_markdown,
-            supporting_evidence_markdown,
-            profile,
-        ),
-        Some(model.clone()),
-        lane_synthesis_schema(),
-    )
-    .with_tier(ModelTier::Fast);
-    req.timeout_seconds = Some(timeout);
-
-    let (result, response): (LaneSynthesis, _) = run_structured(llm, req, "MergeSynthesis").await?;
-    if let Some(tracker) = usage_tracker {
-        tracker.add_llm(&response.usage, Some(&model));
-    }
-    Ok(result)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn synthesize_review(
-    prompt: &str,
-    merged_summary_markdown: &str,
-    evidence_appendix_markdown: &str,
-    profile: &ResearchProfile,
-    settings: &Settings,
-    llm: &dyn LlmRunner,
-    usage_tracker: Option<&UsageTracker>,
-    model_override: Option<&str>,
-) -> Result<ReviewSynthesis> {
-    let model = model_override
-        .unwrap_or(&settings.synthesizer_model)
-        .to_string();
-    let timeout = settings.agent_timeout_seconds.max(240);
-    let mut req = LlmRequest::structured(
-        build_final_synthesis_prompt(
-            prompt,
-            merged_summary_markdown,
-            evidence_appendix_markdown,
-            profile,
-        ),
-        Some(model.clone()),
-        review_synthesis_schema(),
-    );
-    req.timeout_seconds = Some(timeout);
-
-    let (result, response): (ReviewSynthesis, _) =
-        run_structured(llm, req, "ReviewSynthesis").await?;
-    if let Some(tracker) = usage_tracker {
-        tracker.add_llm(&response.usage, Some(&model));
-    }
-    Ok(result)
-}
-
-pub fn render_review_synthesis_markdown(synthesis: &ReviewSynthesis) -> String {
-    let mut lines = vec![
-        "# Research Synthesis".to_string(),
-        String::new(),
-        synthesis.summary.clone(),
-        String::new(),
-        "## Key Findings".to_string(),
-    ];
-    for item in &synthesis.key_findings {
-        lines.push(format!("- {item}"));
-    }
-    lines.push(String::new());
-    lines.push("## Bottom Line".to_string());
-    lines.push(synthesis.recommendation.clone());
-    lines.push(String::new());
-    lines.push("## Sources".to_string());
-    for s in &synthesis.sources {
-        let label = s.title.as_deref().unwrap_or(&s.url);
-        lines.push(format!("- {label}: {}", s.url));
-    }
-    if !synthesis.gaps.is_empty() {
-        lines.push(String::new());
-        lines.push("## Gaps".to_string());
-        for g in &synthesis.gaps {
-            lines.push(format!("- {g}"));
+    synthesis.conflicts.retain(|c| !c.source_ids.is_empty());
+    synthesis.sources.retain_mut(|note| {
+        let known = catalog.known_ids(std::slice::from_ref(&note.source_id));
+        match known.into_iter().next() {
+            Some(id) => {
+                note.source_id = id;
+                true
+            }
+            None => false,
         }
+    });
+    let dropped = before - synthesis.claims.len();
+    if dropped > 0 {
+        warn!("dropped {dropped} claims that cite no known source");
     }
-    lines.join("\n")
+}
+
+/// Run every lane's synthesis, a few at a time. Results keep lane order.
+pub async fn synthesize_lanes(
+    ctx: SynthesisCtx<'_>,
+    packets: Vec<LaneContextPacket>,
+) -> Result<Vec<LaneSummaryPacket>> {
+    let calls: Vec<_> = packets
+        .into_iter()
+        .map(|packet| synthesize_lane(ctx, packet))
+        .collect();
+    stream::iter(calls)
+        .buffered(SYNTHESIS_CONCURRENCY)
+        .try_collect()
+        .await
+}
+
+async fn synthesize_lane(
+    ctx: SynthesisCtx<'_>,
+    packet: LaneContextPacket,
+) -> Result<LaneSummaryPacket> {
+    let prompt = build_lane_synthesis_prompt(
+        ctx.prompt,
+        &packet.lane_name,
+        &packet.lane_goal,
+        &format_source_cards(&packet.cards),
+        ctx.profile,
+    );
+    let schema = lane_synthesis_schema();
+    let mut synthesis: LaneSynthesis = ctx
+        .structured("LaneSynthesis", prompt, schema, ModelTier::Fast)
+        .await?;
+    keep_known_sources(&mut synthesis, &packet.cards);
+    Ok(LaneSummaryPacket {
+        lane_name: packet.lane_name,
+        lane_goal: packet.lane_goal,
+        synthesis,
+        cards: packet.cards,
+    })
+}
+
+pub struct FinalSynthesisInput {
+    pub summaries_markdown: String,
+    pub evidence: Vec<SourceCard>,
+    pub estimated_tokens: usize,
 }
 
 pub fn build_final_synthesis_input(
     prompt: &str,
-    summary_packets: &[LaneSummaryPacket],
+    packets: &[LaneSummaryPacket],
     profile: &ResearchProfile,
     settings: &Settings,
-) -> (String, String, usize) {
-    let merged_summary_markdown = format_child_summaries(summary_packets);
-    let all_cards: Vec<SourceCard> = summary_packets
-        .iter()
-        .flat_map(|p| p.cards.iter().cloned())
-        .collect();
-    let supporting_cards = pack_source_cards(
-        &all_cards,
-        |evidence| {
-            build_final_synthesis_prompt(prompt, &merged_summary_markdown, evidence, profile)
-        },
-        settings.synthesis_final_target_tokens,
-        settings.synthesis_final_hard_max_tokens,
-        settings.synthesis_final_max_sources,
-        settings,
-    );
-    let mut evidence_appendix = format_evidence_appendix(&supporting_cards);
-    let mut estimated = estimate_tokens(&build_final_synthesis_prompt(
-        prompt,
-        &merged_summary_markdown,
-        &evidence_appendix,
-        profile,
-    ));
-    if estimated > settings.synthesis_final_hard_max_tokens {
-        evidence_appendix.clear();
-        estimated = estimate_tokens(&build_final_synthesis_prompt(
-            prompt,
-            &merged_summary_markdown,
-            "",
-            profile,
-        ));
-    }
-    (merged_summary_markdown, evidence_appendix, estimated)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn run_hierarchical_synthesis(
-    prompt: &str,
-    lane_packets: &[LaneContextPacket],
-    raw_fallback_context: &str,
-    profile: &ResearchProfile,
-    settings: &Settings,
-    llm: Arc<dyn LlmRunner>,
-    usage_tracker: Option<&UsageTracker>,
-    model_override: Option<&str>,
-) -> Result<String> {
-    let (merged_summary_markdown, evidence_appendix_markdown) = if lane_packets.is_empty() {
-        (raw_fallback_context.to_string(), String::new())
-    } else {
-        let sem = Arc::new(Semaphore::new(SYNTHESIS_CONCURRENCY));
-        let leaf_futs = lane_packets.iter().map(|packet| {
-            let sem = sem.clone();
-            let llm = llm.clone();
-            async move {
-                let _permit = sem.acquire_owned().await?;
-                let syn = synthesize_lane(
-                    prompt,
-                    packet,
-                    profile,
-                    settings,
-                    llm.as_ref(),
-                    usage_tracker,
-                    model_override,
-                )
-                .await?;
-                Ok::<LaneSummaryPacket, anyhow::Error>(LaneSummaryPacket {
-                    lane_name: packet.lane_name.clone(),
-                    lane_goal: packet.lane_goal.clone(),
-                    synthesis: syn,
-                    cards: packet.cards.clone(),
-                })
-            }
-        });
-        let leaf_packets = try_join_all(leaf_futs).await?;
-
-        let (mut merged_md, mut appendix_md, mut est) =
-            build_final_synthesis_input(prompt, &leaf_packets, profile, settings);
-        if est > settings.synthesis_final_hard_max_tokens {
-            let root = merge_summary_tree(
-                prompt,
-                leaf_packets,
-                profile,
-                settings,
-                llm.clone(),
-                usage_tracker,
-                model_override,
-            )
-            .await?;
-            let (m, a, e) = build_final_synthesis_input(prompt, &[root], profile, settings);
-            merged_md = m;
-            appendix_md = a;
-            est = e;
-        }
-        info!("Final synthesis estimated input tokens={est}");
-        (merged_md, appendix_md)
+) -> FinalSynthesisInput {
+    let summaries_markdown = format_child_summaries(packets);
+    let tokens = |evidence: &str| {
+        let text = build_final_synthesis_prompt(prompt, &summaries_markdown, evidence, profile);
+        estimate_tokens(&text)
     };
-
-    let review = synthesize_review(
-        prompt,
-        &merged_summary_markdown,
-        &evidence_appendix_markdown,
-        profile,
-        settings,
-        llm.as_ref(),
-        usage_tracker,
-        model_override,
-    )
-    .await?;
-    Ok(render_review_synthesis_markdown(&review))
+    let evidence = hydrate_evidence(packets, tokens(""), final_limits(settings), settings);
+    let estimated_tokens = tokens(&format_source_cards(&evidence));
+    FinalSynthesisInput {
+        summaries_markdown,
+        evidence,
+        estimated_tokens,
+    }
 }
 
-async fn merge_summary_tree(
-    prompt: &str,
-    mut current: Vec<LaneSummaryPacket>,
-    profile: &ResearchProfile,
-    settings: &Settings,
-    llm: Arc<dyn LlmRunner>,
-    usage_tracker: Option<&UsageTracker>,
-    model_override: Option<&str>,
-) -> Result<LaneSummaryPacket> {
-    let mut level = 1usize;
-    let sem = Arc::new(Semaphore::new(SYNTHESIS_CONCURRENCY));
-    const MAX_MERGE_DEPTH: usize = 8;
+/// Write the final report from the lane summaries, with linked citations and a source list.
+pub async fn synthesize_report(
+    ctx: SynthesisCtx<'_>,
+    packets: Vec<LaneSummaryPacket>,
+) -> Result<String> {
+    let all_cards = unique_cards(&packets);
+    let hard_max = ctx.settings.synthesis_final_hard_max_tokens;
+    let mut input = build_final_synthesis_input(ctx.prompt, &packets, ctx.profile, ctx.settings);
+    if input.estimated_tokens > hard_max && packets.len() > 1 {
+        let root = merge_summary_tree(ctx, packets).await?;
+        input = build_final_synthesis_input(ctx.prompt, &[root], ctx.profile, ctx.settings);
+    }
+    info!(
+        "Final synthesis: {} evidence cards, about {} input tokens",
+        input.evidence.len(),
+        input.estimated_tokens
+    );
 
-    while current.len() > 1 && level <= MAX_MERGE_DEPTH {
-        let mut prepared =
-            group_and_prepare_merge_nodes(prompt, &current, level, profile, settings);
-        // Guarantee strict reduction on every level so oversized packets can never loop forever.
-        if prepared.len() >= current.len() {
-            prepared = current
-                .chunks(2)
-                .enumerate()
-                .map(|(i, chunk)| {
-                    let node_name = format!("Merge L{level} G{}", i + 1);
-                    let child_md = format_child_summaries(chunk);
-                    let est = estimate_tokens(&build_merge_synthesis_prompt(
-                        prompt, &node_name, &child_md, "", profile,
-                    ));
-                    (node_name, child_md, Vec::new(), String::new(), est)
-                })
-                .collect();
+    let prompt = build_final_synthesis_prompt(
+        ctx.prompt,
+        &input.summaries_markdown,
+        &format_source_cards(&input.evidence),
+        ctx.profile,
+    );
+    let schema = review_synthesis_schema();
+    let review: ReviewSynthesis = ctx
+        .structured("ReviewSynthesis", prompt, schema, ModelTier::Strong)
+        .await?;
+
+    let catalog = SourceCatalog::new(&all_cards);
+    let mut body = render_report_body(&review, &catalog);
+    if ctx.settings.synthesis_verify_citations {
+        body = flag_unsupported_citations(ctx, body, &catalog).await;
+    }
+    let report = bind_and_verify_citations(&body, &catalog);
+    if !report.unknown_ids.is_empty() || !report.removed_urls.is_empty() {
+        warn!(
+            "removed citations that match no source: ids {:?}, urls {:?}",
+            report.unknown_ids, report.removed_urls
+        );
+    }
+    if report.cited_ids.is_empty() {
+        warn!("the report cites no sources");
+    }
+    Ok(report.markdown)
+}
+
+/// The report with `[S#]` markers, before they become links.
+fn render_report_body(review: &ReviewSynthesis, catalog: &SourceCatalog<'_>) -> String {
+    let mut parts = vec![
+        "# Research Synthesis".to_string(),
+        review.executive_summary.trim().to_string(),
+    ];
+    for section in &review.sections {
+        let heading = section.heading.trim_start_matches('#').trim();
+        // The source list is generated, so a second one could only disagree with it.
+        if ["sources", "references"].contains(&heading.to_lowercase().as_str()) {
+            continue;
         }
-
-        for (name, _, _, _, est) in &prepared {
-            info!("Prepared merge node {name} with estimated input tokens={est}");
-        }
-
-        let merge_futs = prepared
+        parts.push(format!("## {heading}"));
+        let body = section.body_markdown.trim();
+        let cited_inline = catalog.ids_in(body);
+        let uncited: Vec<String> = catalog
+            .known_ids(&section.source_ids)
             .into_iter()
-            .map(|(node_name, child_md, cards, ev_md, _)| {
-                let sem = sem.clone();
-                let llm = llm.clone();
-                async move {
-                    let _permit = sem.acquire_owned().await?;
-                    let syn = synthesize_merge_node(
-                        prompt,
-                        &node_name,
-                        &child_md,
-                        &ev_md,
-                        profile,
-                        settings,
-                        llm.as_ref(),
-                        usage_tracker,
-                        model_override,
-                    )
-                    .await?;
-                    Ok::<LaneSummaryPacket, anyhow::Error>(LaneSummaryPacket {
-                        lane_name: node_name,
-                        lane_goal: format!("Merged summaries at level {level}"),
-                        synthesis: syn,
-                        cards,
-                    })
-                }
-            });
-        current = try_join_all(merge_futs).await?;
+            .filter(|id| !cited_inline.contains(id))
+            .collect();
+        parts.push(body.to_string());
+        if !uncited.is_empty() {
+            parts.push(format!("Also based on {}.", markers(&uncited)));
+        }
+    }
+    if !review.conflicts_and_caveats.is_empty() {
+        parts.push("## Conflicts and Caveats".to_string());
+        parts.push(bullets(&review.conflicts_and_caveats));
+    }
+    parts.push("## Bottom Line".to_string());
+    parts.push(review.recommendation.trim().to_string());
+    if !review.gaps.is_empty() {
+        parts.push("## Gaps".to_string());
+        parts.push(bullets(&review.gaps));
+    }
+    parts.join("\n\n")
+}
+
+fn bullets(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|item| format!("- {}", item.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Merge summaries level by level until one is left. Every level at least halves the count or
+/// groups by budget, so it always ends.
+async fn merge_summary_tree(
+    ctx: SynthesisCtx<'_>,
+    mut current: Vec<LaneSummaryPacket>,
+) -> Result<LaneSummaryPacket> {
+    let mut level = 1;
+    while current.len() > 1 {
+        let mut groups = group_for_merge(ctx, &current);
+        if groups.len() >= current.len() || level >= MAX_MERGE_DEPTH {
+            groups = current.chunks(2).map(<[_]>::to_vec).collect();
+        }
+        let calls: Vec<_> = groups
+            .into_iter()
+            .enumerate()
+            .map(|(idx, group)| merge_group(ctx, group, level, idx + 1))
+            .collect();
+        current = stream::iter(calls)
+            .buffered(SYNTHESIS_CONCURRENCY)
+            .try_collect()
+            .await?;
         level += 1;
     }
-
     Ok(current.remove(0))
 }
 
-type PreparedMergeNode = (String, String, Vec<SourceCard>, String, usize);
-
-fn prepare_merge_group(
-    prompt: &str,
-    packets: &[LaneSummaryPacket],
+async fn merge_group(
+    ctx: SynthesisCtx<'_>,
+    group: Vec<LaneSummaryPacket>,
     level: usize,
-    group_index: usize,
-    profile: &ResearchProfile,
-    settings: &Settings,
-) -> PreparedMergeNode {
-    let node_name = format!("Merge L{level} G{group_index}");
-    let child_md = format_child_summaries(packets);
-    let combined_cards: Vec<SourceCard> = packets
-        .iter()
-        .flat_map(|p| p.cards.iter().cloned())
-        .collect();
-    let supporting = pack_source_cards(
-        &combined_cards,
-        |ev| build_merge_synthesis_prompt(prompt, &node_name, &child_md, ev, profile),
-        settings.synthesis_merge_target_tokens,
-        settings.synthesis_merge_hard_max_tokens,
-        settings.synthesis_merge_max_sources,
-        settings,
+    number: usize,
+) -> Result<LaneSummaryPacket> {
+    let lane_name = format!("Merge L{level} G{number}");
+    let children = format_child_summaries(&group);
+    let build = |evidence: &str| {
+        build_merge_synthesis_prompt(ctx.prompt, &lane_name, &children, evidence, ctx.profile)
+    };
+    let evidence = hydrate_evidence(
+        &group,
+        estimate_tokens(&build("")),
+        merge_limits(ctx.settings),
+        ctx.settings,
     );
-    let ev_md = format_source_cards(&supporting);
-    let est = estimate_tokens(&build_merge_synthesis_prompt(
-        prompt, &node_name, &child_md, &ev_md, profile,
-    ));
-    (node_name, child_md, supporting, ev_md, est)
+    let prompt = build(&format_source_cards(&evidence));
+    let schema = lane_synthesis_schema();
+    let mut synthesis: LaneSynthesis = ctx
+        .structured("MergeSynthesis", prompt, schema, ModelTier::Fast)
+        .await?;
+    let cards = unique_cards(&group);
+    keep_known_sources(&mut synthesis, &cards);
+    Ok(LaneSummaryPacket {
+        lane_goal: format!("Merged summaries at level {level}"),
+        lane_name,
+        synthesis,
+        cards,
+    })
 }
 
-fn group_and_prepare_merge_nodes(
-    prompt: &str,
+/// Neighboring packets that fit one merge prompt together.
+fn group_for_merge(
+    ctx: SynthesisCtx<'_>,
     packets: &[LaneSummaryPacket],
-    level: usize,
-    profile: &ResearchProfile,
-    settings: &Settings,
-) -> Vec<PreparedMergeNode> {
-    let mut prepared_groups: Vec<PreparedMergeNode> = Vec::new();
-    let mut current: Vec<LaneSummaryPacket> = Vec::new();
-    let mut current_prepared: Option<PreparedMergeNode> = None;
-
+) -> Vec<Vec<LaneSummaryPacket>> {
+    let mut groups: Vec<Vec<LaneSummaryPacket>> = Vec::new();
+    let mut group_tokens = 0;
     for packet in packets {
-        let mut candidate = current.clone();
-        candidate.push(packet.clone());
-        let candidate_prepared = prepare_merge_group(
-            prompt,
-            &candidate,
-            level,
-            prepared_groups.len() + 1,
-            profile,
-            settings,
-        );
-        if !current.is_empty()
-            && (candidate.len() > settings.synthesis_merge_max_children
-                || candidate_prepared.4 > settings.synthesis_merge_target_tokens)
-        {
-            if let Some(prev) = current_prepared.take() {
-                prepared_groups.push(prev);
+        let tokens = estimate_tokens(&format_summary_packet(packet));
+        match groups.last_mut() {
+            Some(group)
+                if group.len() < ctx.settings.synthesis_merge_max_children
+                    && group_tokens + tokens <= ctx.settings.synthesis_merge_target_tokens =>
+            {
+                group.push(packet.clone());
+                group_tokens += tokens;
             }
-            let single = vec![packet.clone()];
-            current_prepared = Some(prepare_merge_group(
-                prompt,
-                &single,
-                level,
-                prepared_groups.len() + 1,
-                profile,
-                settings,
-            ));
-            current = single;
-        } else {
-            current = candidate;
-            current_prepared = Some(candidate_prepared);
+            _ => {
+                groups.push(vec![packet.clone()]);
+                group_tokens = tokens;
+            }
         }
     }
-    if let Some(last) = current_prepared {
-        prepared_groups.push(last);
-    }
-    prepared_groups
+    groups
 }

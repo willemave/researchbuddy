@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 
 use crate::domain::{SourceCard, SourceKind};
+use crate::text::passages::distill_source_for_query;
 
 const CAVEAT_MARKERS: &[&str] = &[
     "however",
@@ -19,20 +20,6 @@ const CAVEAT_MARKERS: &[&str] = &[
     "caveat",
     "limitation",
     "concern",
-];
-
-const SIGNAL_MARKERS: &[&str] = &[
-    "recommend",
-    "tested",
-    "comparison",
-    "durability",
-    "reliability",
-    "quiet",
-    "noise",
-    "battery",
-    "performance",
-    "warranty",
-    "return",
 ];
 
 const NOISE_MARKERS: &[&str] = &[
@@ -56,143 +43,22 @@ fn numeric_signal_re() -> &'static Regex {
     })
 }
 
-pub fn distill_source_text(raw: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let cleaned = raw.trim();
-    if cleaned.is_empty() {
-        return String::new();
-    }
-
-    let candidates = extract_signal_segments(cleaned);
-    let mut scored: Vec<(i32, String)> = Vec::new();
-    let mut seen_segments: HashSet<String> = HashSet::new();
-
-    for candidate in candidates {
-        let normalized = normalize_segment(&candidate);
-        if normalized.len() < 20 || !seen_segments.insert(normalized) {
-            continue;
-        }
-        let score = score_segment(&candidate);
-        if score <= 0 {
-            continue;
-        }
-        scored.push((score, candidate));
-    }
-
-    if scored.is_empty() {
-        return clip_chars(&collapse_whitespace(cleaned), max_chars);
-    }
-
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.len().cmp(&a.1.len())));
-
-    let mut highlights = Vec::new();
-    let mut quantitative = Vec::new();
-    let mut caveats = Vec::new();
-
-    for (_, candidate) in scored {
-        let lowered = candidate.to_ascii_lowercase();
-        if CAVEAT_MARKERS.iter().any(|m| lowered.contains(m)) {
-            caveats.push(candidate);
-        } else if numeric_signal_re().is_match(&candidate) {
-            quantitative.push(candidate);
-        } else {
-            highlights.push(candidate);
-        }
-    }
-
-    let mut parts = Vec::new();
-    append_section(&mut parts, "Highlights", &highlights, 5);
-    append_section(&mut parts, "Quantitative Signals", &quantitative, 4);
-    append_section(&mut parts, "Caveats", &caveats, 3);
-
-    let distilled = parts.join("\n").trim().to_string();
-    if distilled.is_empty() {
-        return clip_chars(&collapse_whitespace(cleaned), max_chars);
-    }
-    clip_chars(&distilled, max_chars)
+pub(crate) fn is_quantified(text: &str) -> bool {
+    numeric_signal_re().is_match(text)
 }
 
-fn extract_signal_segments(raw: &str) -> Vec<String> {
-    let lines: Vec<String> = raw
-        .lines()
-        .map(|l| {
-            l.trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '*')
-                .to_string()
-        })
-        .filter(|l| !l.is_empty())
-        .collect();
-    if lines.len() >= 6 {
-        return lines;
-    }
-
-    // Split on sentence boundaries without lookbehind (Rust regex crate is linear-time).
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let chars: Vec<char> = raw.chars().collect();
-    for (idx, &ch) in chars.iter().enumerate() {
-        current.push(ch);
-        let is_end = matches!(ch, '.' | '!' | '?');
-        let next_is_ws = chars.get(idx + 1).is_some_and(|c| c.is_whitespace());
-        if is_end && next_is_ws {
-            let trimmed = current.trim();
-            if !trimmed.is_empty() {
-                segments.push(trimmed.to_string());
-            }
-            current.clear();
-        }
-    }
-    let tail = current.trim();
-    if !tail.is_empty() {
-        segments.push(tail.to_string());
-    }
-    segments
-}
-
-fn normalize_segment(value: &str) -> String {
-    value
-        .to_ascii_lowercase()
+pub(crate) fn mentions_caveat(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    lowered
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+        .any(|word| CAVEAT_MARKERS.contains(&word.strip_suffix('s').unwrap_or(word)))
 }
 
-fn score_segment(segment: &str) -> i32 {
-    let lowered = segment.to_ascii_lowercase();
-    if NOISE_MARKERS.iter().any(|m| lowered.contains(m)) {
-        return -5;
-    }
-    let mut score = 0;
-    if numeric_signal_re().is_match(segment) {
-        score += 3;
-    }
-    if CAVEAT_MARKERS.iter().any(|m| lowered.contains(m)) {
-        score += 2;
-    }
-    if SIGNAL_MARKERS.iter().any(|m| lowered.contains(m)) {
-        score += 1;
-    }
-    let len = segment.chars().count();
-    if (40..=280).contains(&len) {
-        score += 1;
-    }
-    if len > 450 {
-        score -= 1;
-    }
-    score
-}
-
-fn append_section(parts: &mut Vec<String>, heading: &str, values: &[String], limit: usize) {
-    if values.is_empty() {
-        return;
-    }
-    parts.push(format!("### {heading}"));
-    for value in values.iter().take(limit) {
-        parts.push(format!("- {value}"));
-    }
-    parts.push(String::new());
+/// Short site chrome such as cookie banners. Longer text that mentions cookies is content.
+pub(crate) fn is_noise(text: &str) -> bool {
+    const MAX_NOISE_CHARS: usize = 200;
+    let lowered = text.to_lowercase();
+    text.chars().count() <= MAX_NOISE_CHARS && NOISE_MARKERS.iter().any(|m| lowered.contains(m))
 }
 
 pub fn tokenize_score_terms(values: &[Option<&str>]) -> HashSet<String> {
@@ -249,14 +115,11 @@ pub fn score_source_card(
     if title.is_some_and(|t| !t.trim().is_empty()) {
         score += 4;
     }
-    if distilled_text.contains("### Quantitative Signals") {
+    if is_quantified(distilled_text) {
         score += 6;
     }
-    if distilled_text.contains("### Caveats") {
+    if mentions_caveat(distilled_text) {
         score += 5;
-    }
-    if distilled_text.contains("### Highlights") {
-        score += 3;
     }
     if matches!(
         source_kind,
@@ -282,7 +145,7 @@ pub fn build_source_card(
     source_query: Option<&str>,
     evidence_max_chars: usize,
 ) -> Option<SourceCard> {
-    let distilled_text = distill_source_text(raw, evidence_max_chars);
+    let distilled_text = distill_source_for_query(raw, prompt, lane_goal, evidence_max_chars);
     if distilled_text.is_empty() {
         return None;
     }
@@ -307,20 +170,39 @@ pub fn build_source_card(
         distilled_text,
         relevance_score,
         discoveries: Vec::new(),
+        published_date: None,
+        work_id: None,
+        source_id: None,
     })
 }
 
 pub fn format_source_card(card: &SourceCard) -> String {
     let title = card.title.as_deref().unwrap_or("(untitled)");
-    let mut lines = vec![
-        "### Source Card".to_string(),
+    let mut lines = vec!["### Source Card".to_string()];
+    if let Some(id) = &card.source_id {
+        lines.push(format!("Source ID: {id}"));
+    }
+    lines.extend([
         format!("Lane: {}", card.lane_name),
         format!("Goal: {}", card.lane_goal),
         format!("Type: {}", card.source_kind),
         format!("Relevance Score: {}/100", card.relevance_score),
         format!("Title: {title}"),
         format!("URL: {}", card.url),
-    ];
+    ]);
+    if let Some(date) = &card.published_date {
+        lines.push(format!("Published: {date}"));
+    }
+    if let Some(work) = &card.work_id {
+        lines.push(format!("Work ID: {work}"));
+    }
+    if !card.discoveries.is_empty() {
+        lines.push(format!(
+            "Discoveries: {} searches in {} lanes",
+            card.discoveries.len(),
+            card.discovery_lanes().len()
+        ));
+    }
     if let Some(q) = card.source_query.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("Source Query: {q}"));
     }
@@ -361,18 +243,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn distills_signals_and_drops_cookie_noise() {
-        let raw = "\
-Accept all cookies and privacy policy before continuing.\n\
-Tested at 42 dB noise level over 120 cycles with consistent drying.\n\
-However, the lower rack tines are a known complaint on wide plates.\n\
-We recommend this dishwasher for quiet apartment kitchens.\n\
-Sign in or subscribe for newsletter advertisements.\n\
-Battery backup is not applicable; power draw measured at 1.2 kWh per cycle.";
-        let distilled = distill_source_text(raw, 1400);
-        assert!(distilled.contains("### Quantitative Signals"));
-        assert!(distilled.contains("### Caveats"));
-        assert!(!distilled.to_ascii_lowercase().contains("cookies"));
+    fn card_drops_cookie_noise_and_shows_provenance() {
+        let raw = "Accept all cookies and privacy policy before continuing.\n\n\
+            Tested at 42 dB noise level over 120 cycles with consistent drying.";
+        let mut card = build_source_card(
+            "dishwasher noise",
+            "Noise",
+            "Measure noise",
+            "https://a.test/1",
+            Some("Noise test"),
+            raw,
+            None,
+            1400,
+        )
+        .unwrap();
+        assert!(!card.distilled_text.to_lowercase().contains("cookies"));
+        card.source_id = Some("S4".into());
+        card.published_date = Some("2026-01-02".into());
+        let text = format_source_card(&card);
+        assert!(text.contains("Source ID: S4") && text.contains("Published: 2026-01-02"));
     }
 
     #[test]

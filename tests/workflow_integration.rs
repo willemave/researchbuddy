@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,8 @@ use researchbuddy::constants::FOLLOWUP_MEMORY_FILENAME;
 use researchbuddy::domain::{LlmUsage, ResearchMode, ReviewRunRequest, RunStatus};
 use researchbuddy::llm::{LlmRequest, LlmResponse, LlmRunner};
 use researchbuddy::pipeline::{
-    answer_followup_question, load_followup_memory, run_review, SearchLimiter,
+    answer_followup_question, load_followup_memory, refresh_cards_for_question, run_review,
+    SearchLimiter,
 };
 use researchbuddy::storage::Storage;
 
@@ -88,28 +90,29 @@ impl LlmRunner for MockLlmRunner {
         {
             json!({
                 "summary": "Bosch 800 runs at 42 dB and dries plastic well with CrystalDry; lower rack tine spacing is a recurring caveat.",
-                "key_findings": [
-                    "Measured at 42 dB in apartment testing.",
-                    "CrystalDry zeolite drying handles plastics effectively."
+                "claims": [
+                    {
+                        "claim": "The Bosch 800 measured 42 dB in apartment testing.",
+                        "source_ids": ["S1"],
+                        "evidence_type": "measurement",
+                        "caveat": null
+                    }
                 ],
-                "sources": [
-                    {"url": "https://appliances.test/bosch-800", "title": "Bosch 800 Review", "notes": "Measured 42 dB"}
-                ],
+                "conflicts": [],
+                "sources": [{"source_id": "S1", "notes": "Measured 42 dB"}],
                 "gaps": ["Long-term zeolite component repair pricing beyond 5 years"]
             })
             .to_string()
         } else if req.prompt.contains("compact research summary material") {
             json!({
-                "summary": "Bosch 800 is the standout quiet apartment dishwasher at 42 dB with strong plastic drying.",
-                "key_findings": [
-                    "Measured at 42 dB during wash cycles.",
-                    "CrystalDry outperforms condensation drying on plastics.",
-                    "Lower rack tine geometry can frustrate wide bowls."
-                ],
-                "recommendation": "Choose Bosch 800 for quiet apartments unless you prioritize Miele rack flexibility.",
-                "sources": [
-                    {"url": "https://appliances.test/bosch-800", "title": "Bosch 800 Review", "notes": "Acoustic measurements"}
-                ],
+                "executive_summary": "Bosch 800 is the standout quiet apartment dishwasher at 42 dB [S1].",
+                "sections": [{
+                    "heading": "Noise and drying",
+                    "body_markdown": "Measured at 42 dB during wash cycles [S1, S99]. See https://made-up.test/x for more. Lower rack tines can frustrate wide bowls [S2].",
+                    "source_ids": ["S1"]
+                }],
+                "conflicts_and_caveats": [],
+                "recommendation": "Choose Bosch 800 for quiet apartments.",
                 "gaps": ["Limited 10-year reliability data on newer revisions"]
             })
             .to_string()
@@ -128,6 +131,14 @@ impl LlmRunner for MockLlmRunner {
             thread_id: Some("mock-thread".into()),
         })
     }
+}
+
+fn resolve_page(run_dir: &Path, name_part: &str) -> PathBuf {
+    fs::read_dir(run_dir.join("markdown"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.to_string_lossy().contains(name_part))
+        .expect("stored page")
 }
 
 #[test]
@@ -247,8 +258,20 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
 
     let result = run_review(&request, &deps, None, true).await.unwrap();
     assert!(result.synthesis_markdown.contains("Bosch 800"));
-    assert!(result.synthesis_markdown.contains("## Key Findings"));
+    assert!(result.synthesis_markdown.contains("## Noise and drying"));
     assert!(result.synthesis_markdown.contains("## Bottom Line"));
+    // Links in the text and in the source list are the same real sources.
+    let (body, sources) = result
+        .synthesis_markdown
+        .split_once("## Sources")
+        .expect("generated source list");
+    for url in ["https://appliances.test/bosch-800", html_url.as_str()] {
+        assert!(
+            body.contains(url) && sources.contains(url),
+            "{body}\n{sources}"
+        );
+    }
+    assert!(!body.contains("[S") && !body.contains("made-up.test"));
 
     let run_record = storage.fetch_run(&result.run_id).unwrap().unwrap();
     assert_eq!(run_record.status, RunStatus::Completed);
@@ -303,6 +326,50 @@ async fn full_review_workflow_and_followup_work_end_to_end() {
         max_discoveries >= 6,
         "expected all 6 cross-lane query discoveries merged, got {max_discoveries}"
     );
+    // Answers use passages picked for the new question from the stored page.
+    let page = memory
+        .source_cards
+        .iter()
+        .find(|card| card.url == html_url)
+        .unwrap();
+    let stored = resolve_page(&run_record.output_dir, "bosch-800-static");
+    let filler = "The kitchen tour continued through several rooms of the house. ".repeat(200);
+    fs::write(
+        &stored,
+        format!("{filler}\n\nThe silverware basket holds twelve chopsticks."),
+    )
+    .unwrap();
+    assert!(!page.distilled_text.contains("chopsticks"));
+    let question = "Does the silverware basket fit chopsticks?";
+    let refreshed = refresh_cards_for_question(
+        &memory,
+        &storage,
+        &run_record.output_dir,
+        question,
+        &settings,
+    )
+    .unwrap();
+    let page = refreshed
+        .source_cards
+        .iter()
+        .find(|card| card.url == html_url)
+        .unwrap();
+    assert!(page.distilled_text.contains("twelve chopsticks"));
+    // Without the stored page the saved card text is used.
+    fs::remove_file(&stored).unwrap();
+    let fallback = refresh_cards_for_question(
+        &memory,
+        &storage,
+        &run_record.output_dir,
+        question,
+        &settings,
+    )
+    .unwrap();
+    assert!(fallback
+        .source_cards
+        .iter()
+        .any(|card| card.url == html_url && card.distilled_text.contains("42 dB")));
+
     let answer = answer_followup_question(
         &memory,
         "What are the rack caveats?",

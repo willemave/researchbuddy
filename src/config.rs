@@ -133,6 +133,10 @@ pub struct Settings {
     pub synthesis_final_target_tokens: usize,
     pub synthesis_final_hard_max_tokens: usize,
     pub synthesis_final_max_sources: usize,
+    /// Mark report statements that a fast model finds unsupported by their cited passages.
+    pub synthesis_verify_citations: bool,
+    /// Search once more for the gaps left after lane synthesis.
+    pub synthesis_gap_closure_enabled: bool,
 }
 
 impl Settings {
@@ -332,7 +336,7 @@ impl Settings {
                 900,
             ),
 
-            evidence_max_chars: get_usize(env, "EVIDENCE_MAX_CHARS", 1400, 200, 5000),
+            evidence_max_chars: get_usize(env, "EVIDENCE_MAX_CHARS", 3600, 200, 20_000),
             synthesis_merge_target_tokens: get_usize(
                 env,
                 "SYNTHESIS_MERGE_TARGET_TOKENS",
@@ -348,7 +352,7 @@ impl Settings {
                 250_000,
             ),
             synthesis_merge_max_children: get_usize(env, "SYNTHESIS_MERGE_MAX_CHILDREN", 4, 2, 16),
-            synthesis_merge_max_sources: get_usize(env, "SYNTHESIS_MERGE_MAX_SOURCES", 12, 1, 50),
+            synthesis_merge_max_sources: get_usize(env, "SYNTHESIS_MERGE_MAX_SOURCES", 40, 1, 200),
             synthesis_final_target_tokens: get_usize(
                 env,
                 "SYNTHESIS_FINAL_TARGET_TOKENS",
@@ -363,7 +367,9 @@ impl Settings {
                 4000,
                 400_000,
             ),
-            synthesis_final_max_sources: get_usize(env, "SYNTHESIS_FINAL_MAX_SOURCES", 18, 1, 80),
+            synthesis_final_max_sources: get_usize(env, "SYNTHESIS_FINAL_MAX_SOURCES", 100, 1, 400),
+            synthesis_verify_citations: get_bool(env, "SYNTHESIS_VERIFY_CITATIONS", false),
+            synthesis_gap_closure_enabled: get_bool(env, "SYNTHESIS_GAP_CLOSURE_ENABLED", false),
         }
     }
 
