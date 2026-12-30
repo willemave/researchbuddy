@@ -35,7 +35,7 @@ It adapts to seven explicit research domains (`--domain`):
 
 ## Quickstart
 
-**Requirements:** A local agent harness (`codex`, `claude`, or `amp`), one search provider (Exa, Tavily, Firecrawl, or Chrome without a key), and Rust/Cargo if building from source.
+**Requirements:** A local agent harness (`codex`, `claude`, or `amp`), one search provider API key (Exa, Tavily, or Firecrawl — all three offer a monthly $0 free tier with no credit card), and Rust/Cargo if building from source.
 
 ```bash
 # Install
@@ -46,7 +46,7 @@ git clone https://github.com/willemave/researchbuddy && cd researchbuddy
 cargo build --release
 
 # Choose a search provider and validate
-researchbuddy setup          # Exa, Tavily, Firecrawl, or Chrome without a key
+researchbuddy setup          # choose Exa, Tavily, or Firecrawl (all have $0 free tiers)
 researchbuddy doctor         # validate everything is ready
 researchbuddy doctor --fix   # repair local setup gaps
 
@@ -154,7 +154,7 @@ Full reference: [`docs/cli-reference.md`](docs/cli-reference.md) and [`docs/agen
 
 ## Configuration
 
-ResearchBuddy needs **one search provider**: an API key, or Chrome as a less accurate fallback without a key. Run `researchbuddy setup` to choose. If `SEARCH_PROVIDER` is unset, it auto-selects from `EXA_API_KEY`, `TAVILY_API_KEY`, then `FIRECRAWL_API_KEY`.
+ResearchBuddy needs **one search provider API key** (Exa, Tavily, or Firecrawl — all three offer a renewing $0/month free tier with no credit card). Run `researchbuddy setup` to choose and test one. If `SEARCH_PROVIDER` is unset, it auto-selects from `EXA_API_KEY`, `TAVILY_API_KEY`, then `FIRECRAWL_API_KEY`.
 
 It also auto-loads search settings from local agent installs:
 - **Hermes:** `~/.hermes/.env`
@@ -166,7 +166,7 @@ Hermes/OpenClaw search config is treated as the shared credential source and is 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `RESEARCHBUDDY_HOME` | `~/.researchbuddy` | Per-user state directory for the SQLite DB and run artifacts |
-| `SEARCH_PROVIDER` | auto | `exa`, `tavily`, `firecrawl`, or `chrome` |
+| `SEARCH_PROVIDER` | auto | `exa`, `tavily`, or `firecrawl` |
 | `EXA_API_KEY` | -- | Exa search key |
 | `TAVILY_API_KEY` | -- | Tavily search key |
 | `FIRECRAWL_API_KEY` | -- | Firecrawl search key |

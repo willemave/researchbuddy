@@ -46,8 +46,6 @@ pub struct Settings {
     pub search_min_results_per_query: usize,
     pub search_query_budget: usize,
     pub search_query_budget_per_lane: usize,
-    /// Replaces `search_query_budget` when Chrome does the searching.
-    pub chrome_search_query_budget: usize,
     pub initial_search_queries_per_lane: usize,
     pub semantic_dedupe_enabled: bool,
     pub semantic_query_similarity_threshold: f64,
@@ -207,7 +205,6 @@ impl Settings {
             ),
             search_query_budget: get_usize(env, "SEARCH_QUERY_BUDGET", 40, 1, 200),
             search_query_budget_per_lane: get_usize(env, "SEARCH_QUERY_BUDGET_PER_LANE", 5, 1, 20),
-            chrome_search_query_budget: get_usize(env, "CHROME_SEARCH_QUERY_BUDGET", 15, 2, 40),
             initial_search_queries_per_lane: get_usize(
                 env,
                 "INITIAL_SEARCH_QUERIES_PER_LANE",
@@ -394,7 +391,7 @@ impl Settings {
     }
 
     pub fn detect_search_provider_from_keys(&self) -> Option<SearchProviderName> {
-        SearchProviderName::WITH_KEY
+        SearchProviderName::ALL
             .into_iter()
             .find(|provider| !self.search_provider_api_key(*provider).is_empty())
     }
@@ -416,12 +413,11 @@ impl Settings {
     /// Reddit and Hacker News alone.
     pub fn ready_search_provider(&self) -> Result<SearchProviderName> {
         let provider = self.effective_search_provider()?;
-        if let Some(key) = provider.env_key_name() {
-            ensure!(
-                !self.search_provider_api_key(provider).is_empty(),
-                "web search needs {key}, which is not set. Run `researchbuddy setup` to add a key or to choose another provider (Chrome needs no key)"
-            );
-        }
+        let key = provider.env_key_name();
+        ensure!(
+            !self.search_provider_api_key(provider).is_empty(),
+            "web search needs {key}, which is not set. Run `researchbuddy setup` to add a free API key (Exa, Tavily, or Firecrawl)"
+        );
         Ok(provider)
     }
 
@@ -447,7 +443,6 @@ impl Settings {
             SearchProviderName::Exa => self.exa_api_key.trim(),
             SearchProviderName::Tavily => self.tavily_api_key.trim(),
             SearchProviderName::Firecrawl => self.firecrawl_api_key.trim(),
-            SearchProviderName::Chrome => "",
         }
     }
 
@@ -456,15 +451,8 @@ impl Settings {
             SearchProviderName::Exa => &mut self.exa_api_key,
             SearchProviderName::Tavily => &mut self.tavily_api_key,
             SearchProviderName::Firecrawl => &mut self.firecrawl_api_key,
-            SearchProviderName::Chrome => return,
         };
         *slot = key.to_string();
-    }
-
-    /// Chrome profile for browser searches. It keeps cookies between runs, so Google asks for
-    /// fewer human checks.
-    pub fn chrome_profile_dir(&self) -> PathBuf {
-        self.data_dir.join("chrome-profile")
     }
 }
 
@@ -521,10 +509,9 @@ const AGENT_SEARCH_KEYS: &[&str] = &[
     "FIRECRAWL_API_KEY",
 ];
 
-/// A provider named in another agent's config. That config cannot turn on browser searches,
-/// because opening Chrome is a choice to make in ResearchBuddy.
+/// A supported search provider named in another agent's config.
 fn parse_shared_provider(raw: &str) -> Option<SearchProviderName> {
-    SearchProviderName::parse(raw).filter(|p| SearchProviderName::WITH_KEY.contains(p))
+    SearchProviderName::parse(raw)
 }
 
 pub const X_TOKEN_KEYS: &[&str] = &["X_BEARER_TOKEN", "X_APP_BEARER_TOKEN"];
@@ -606,7 +593,7 @@ fn load_openclaw_config(path: &Path, target_env: &mut HashMap<String, String>) {
 
     let order: Vec<SearchProviderName> = match explicit {
         Some(p) => vec![p],
-        None => SearchProviderName::WITH_KEY.to_vec(),
+        None => SearchProviderName::ALL.to_vec(),
     };
 
     let mut resolved = None;
@@ -624,11 +611,9 @@ fn load_openclaw_config(path: &Path, target_env: &mut HashMap<String, String>) {
     target_env
         .entry("SEARCH_PROVIDER".to_string())
         .or_insert_with(|| provider.as_str().to_string());
-    if let Some(name) = provider.env_key_name() {
-        target_env
-            .entry(name.to_string())
-            .or_insert_with(|| api_key.trim().to_string());
-    }
+    target_env
+        .entry(provider.env_key_name().to_string())
+        .or_insert_with(|| api_key.trim().to_string());
 
     if provider == SearchProviderName::Exa {
         let search_type = read_nested(

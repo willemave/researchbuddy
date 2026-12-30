@@ -5,13 +5,13 @@ Entrypoints:
 - `scripts/researchbuddy`
 
 ## setup
-Usage: `researchbuddy setup --provider exa|tavily|firecrawl|chrome [--api-key KEY] [--x-bearer-token TOKEN] [--skip-test]`
+Usage: `researchbuddy setup --provider exa|tavily|firecrawl [--api-key KEY] [--x-bearer-token TOKEN] [--skip-test]`
 Purpose: Choose, test and save the search provider.
 Behavior:
 - Always pass `--provider`. Without it the command asks questions and needs a terminal.
+- All three providers (`exa`, `tavily`, `firecrawl`) offer a monthly $0 free tier with no credit card.
 - Reuses a key that is already configured when `--api-key` is absent.
 - Saves nothing when the test search fails.
-- `chrome` needs no key but is less accurate, opens a visible window and may need the user to clear a human check. Ask the user before choosing it.
 
 ## start
 Usage: `researchbuddy start "<prompt>" --domain services|product|dining|tech|science|business|general [--x off|small|medium|large] [--json]`

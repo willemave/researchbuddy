@@ -11,7 +11,7 @@ Use the Homebrew command unless the user explicitly asks to work inside a source
 - Always pass `--provider`. Without it the command asks questions and needs a terminal.
 
 Options:
-- `--provider exa|tavily|firecrawl|chrome`: search provider. `chrome` needs no key but is less accurate, opens a visible window and may need the user to clear a human check. Ask the user before choosing it.
+- `--provider exa|tavily|firecrawl`: search provider (all three offer a monthly $0 free tier with no credit card).
 - `--api-key TEXT`: key for the provider. Without it, an already configured key is used.
 - `--x-bearer-token TEXT`: token for the X lane.
 - `--skip-test`: save without the test search.

@@ -14,7 +14,7 @@ Use this skill when the task is about using ResearchBuddy for research, installi
 3. For OpenClaw, install this skill with `researchbuddy skills install openclaw --scope shared`, or use `--scope workspace --workspace /path/to/workspace` for one workspace only.
 4. In OpenClaw environments, inspect `~/.openclaw/openclaw.json` before asking for search-provider credentials. If it already has `plugins.entries.<provider>.config.webSearch.apiKey`, legacy `tools.web.search.<provider>.apiKey`, or `tools.web.search.apiKey` for `exa`, `tavily`, or `firecrawl`, ask once whether ResearchBuddy should reuse it.
 5. If the user approves reuse, do not ask them to paste a duplicate API key. Run `researchbuddy doctor --fix`; ResearchBuddy auto-loads OpenClaw config and does not copy provider credentials into local `.env`.
-6. If OpenClaw has no usable provider config, or the user declines reuse, ask for one provider key and save it with `researchbuddy setup --provider <provider> --api-key <key>`. If the user has no key and wants none, offer `--provider chrome` and say that it is less accurate and opens a Chrome window. Then rerun `researchbuddy doctor`.
+6. If OpenClaw has no usable provider config, or the user declines reuse, ask for one provider API key (Exa, Tavily, and Firecrawl all offer monthly $0 free tiers with no credit card) and save it with `researchbuddy setup --provider <provider> --api-key <key>`. Then rerun `researchbuddy doctor`.
 7. Start long research jobs with `researchbuddy start "<prompt>" --domain <domain> --json`; the command returns immediately with the run ID, PID, status command, watch command, and log path.
 8. Use `researchbuddy status`, `researchbuddy watch`, and `researchbuddy followup "<question>"` against the current run by default.
 
@@ -47,13 +47,13 @@ Use this skill when the task is about using ResearchBuddy for research, installi
 - `researchbuddy skills install openclaw`
 - `researchbuddy list`
 
-Read `references/commands.md` before using less-common options such as `--prompt-file`, `--result-file`, `--output-dir`, model overrides, `--skip-playwright`, or JSON output.
+Read `references/commands.md` before using less-common options such as `--prompt-file`, `--result-file`, `--output-dir`, model overrides, or JSON output.
 
 ## Config Model
 
-- ResearchBuddy is env-driven. It reads process environment variables, `~/.hermes/.env`, `~/.openclaw/.env`, `~/.openclaw/openclaw.json`, and local `.env`.
-- Shared agent configs are canonical for search-provider credentials; local `.env` is only for manual fallback config.
-- `researchbuddy doctor --fix` validates detected search-provider config, prepares storage/database, installs Playwright browsers, and repairs stale runs. It does not copy provider credentials into `.env`.
+- ResearchBuddy is env-driven. It reads process environment variables, `~/.researchbuddy/.env`, `~/.config/researchbuddy/.env`, `~/.hermes/.env`, `~/.openclaw/.env`, and `~/.openclaw/openclaw.json` (untrusted working-directory `.env` files are never loaded).
+- Shared agent configs are canonical for search-provider credentials; `~/.researchbuddy/.env` is for ResearchBuddy-specific config.
+- `researchbuddy doctor --fix` validates detected search-provider config, prepares storage/database, and repairs stale runs. It does not copy provider credentials into `.env`.
 - Homebrew installs should not edit files under the Homebrew prefix or uv cache for config.
 
 ## Outputs

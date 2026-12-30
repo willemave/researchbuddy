@@ -818,19 +818,16 @@ fn setup_saves_an_explicit_provider_and_doctor_accepts_it() {
         ))
         .stdout(predicate::str::contains("[OK] X lane: token set"));
 
-    // Chrome needs no key, and the saved key stays for later.
+    // Switching back to an unconfigured provider fails without overwriting the saved file.
     setup_cmd(tmp.path())
-        .args(["setup", "--provider", "chrome", "--skip-test"])
+        .args(["setup", "--provider", "firecrawl", "--skip-test"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("Less accurate"));
-    let saved = fs::read_to_string(tmp.path().join(".env")).unwrap();
-    assert!(saved.starts_with("SEARCH_PROVIDER=chrome\nTAVILY_API_KEY=tvly-1\n"));
-    setup_cmd(tmp.path())
-        .arg("doctor")
-        .assert()
-        .stdout(predicate::str::contains("chrome provider:"))
-        .stdout(predicate::str::contains("missing").not());
+        .failure()
+        .stderr(predicate::str::contains("FIRECRAWL_API_KEY"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join(".env")).unwrap(),
+        "SEARCH_PROVIDER=tavily\nTAVILY_API_KEY=tvly-1\nX_BEARER_TOKEN=x-1\n"
+    );
 }
 
 #[test]

@@ -132,17 +132,20 @@ fn check_search_config(settings: &Settings) -> DoctorCheck {
     let name = "search config".to_string();
     let (ok, detail) = match settings.effective_search_provider() {
         Err(err) => (false, err.to_string()),
-        Ok(provider) => match provider.env_key_name() {
-            None => (true, "Chrome browser searches, no key needed".to_string()),
-            Some(_) if settings.search_provider_api_key(provider).is_empty() => (
-                false,
-                "no provider key found; run `researchbuddy setup`, or set one in ~/.researchbuddy/.env, the environment, ~/.hermes/.env, ~/.openclaw/.env or ~/.openclaw/openclaw.json".to_string(),
-            ),
-            Some(key) => (
-                true,
-                format!("{key} available from environment or shared agent config; no credentials copied"),
-            ),
-        },
+        Ok(provider) => {
+            let key = provider.env_key_name();
+            if settings.search_provider_api_key(provider).is_empty() {
+                (
+                    false,
+                    "no provider key found; run `researchbuddy setup`, or set one in ~/.researchbuddy/.env, the environment, ~/.hermes/.env, ~/.openclaw/.env or ~/.openclaw/openclaw.json".to_string(),
+                )
+            } else {
+                (
+                    true,
+                    format!("{key} available from environment or shared agent config; no credentials copied"),
+                )
+            }
+        }
     };
     DoctorCheck { name, ok, detail }
 }
@@ -159,17 +162,16 @@ fn check_search_provider(settings: &Settings) -> DoctorCheck {
         }
     };
     let name = format!("{provider} provider");
-    let Some(key_name) = provider.env_key_name() else {
-        return check_chrome_search(name, &settings.chrome_profile_dir());
-    };
+    let key_name = provider.env_key_name();
     let is_explicit = settings.search_provider == SearchProviderSetting::Explicit(provider);
     if settings.search_provider_api_key(provider).is_empty() {
-        // Without any setting, name every way to set one up.
         let detail = if is_explicit {
-            let signup = provider.signup_url().unwrap_or_default();
-            format!("{key_name} missing (get one at {signup}, then run `researchbuddy setup`)")
+            let signup = provider.signup_url();
+            format!(
+                "{key_name} missing (get a free key at {signup}, then run `researchbuddy setup`)"
+            )
         } else {
-            "no search provider configured: run `researchbuddy setup` to add a key (EXA_API_KEY, TAVILY_API_KEY or FIRECRAWL_API_KEY) or to use Chrome without one".to_string()
+            "no search provider configured: run `researchbuddy setup` to add a free API key (EXA_API_KEY, TAVILY_API_KEY, or FIRECRAWL_API_KEY)".to_string()
         };
         return DoctorCheck {
             name,
@@ -187,26 +189,6 @@ fn check_search_provider(settings: &Settings) -> DoctorCheck {
         ok: true,
         detail: format!("{key_name} set ({source})"),
     }
-}
-
-fn check_chrome_search(name: String, profile_dir: &Path) -> DoctorCheck {
-    let (ok, detail) = match (find_chrome(), fs::create_dir_all(profile_dir)) {
-        (None, _) => (
-            false,
-            "Chrome not found; install it or choose another provider with `researchbuddy setup`"
-                .to_string(),
-        ),
-        (_, Err(err)) => (false, format!("{} ({err})", profile_dir.display())),
-        (Some(chrome), Ok(())) => (
-            true,
-            format!(
-                "browser searches with {}, profile {} (less accurate than an API)",
-                chrome.display(),
-                profile_dir.display()
-            ),
-        ),
-    };
-    DoctorCheck { name, ok, detail }
 }
 
 fn check_x_lane(settings: &Settings) -> DoctorCheck {

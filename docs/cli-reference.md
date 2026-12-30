@@ -4,7 +4,7 @@ Primary entry points:
 - Installed command: `researchbuddy`
 - Local wrapper: `scripts/researchbuddy`
 
-## `researchbuddy setup [--provider exa|tavily|firecrawl|chrome] [--api-key KEY] [--x-bearer-token TOKEN] [--skip-test]`
+## `researchbuddy setup [--provider exa|tavily|firecrawl] [--api-key KEY] [--x-bearer-token TOKEN] [--skip-test]`
 Choose how ResearchBuddy searches the web, test it with one search, and save the choice.
 
 - Without `--provider` it asks each question, so it needs a terminal.
@@ -14,20 +14,19 @@ Choose how ResearchBuddy searches the web, test it with one search, and save the
 - `--x-bearer-token` turns on the X lane. The token is saved without a test, because X bills for each read.
 - Keys passed as flags can end up in shell history. Use the questions to avoid that.
 
-Providers:
-- `exa` (recommended), `tavily` or `firecrawl` (both have a free tier without a card): search APIs that also return page text.
-- `chrome`: Google in a visible Chrome window, without a key. Less accurate. Fewer searches (15/run), ~3 in 10 pages fail to read without provider text, slower, Google may pause for a human check, and Google's terms restrict automated searches. ResearchBuddy never switches to it on its own.
-
-During a Chrome run, clear a human check in the window within 3 minutes. Otherwise the remaining web searches are skipped and the report starts with a partial-run warning. The window keeps its own profile in `~/.researchbuddy/chrome-profile`, so only one Chrome run can search at a time.
+Providers (all three offer a renewing monthly $0 free tier with no credit card, and also support URL-to-content page reading):
+- `exa` (recommended): $10/month free credits, no card.
+- `tavily`: 1,000 credits/month free, no card.
+- `firecrawl`: 1,000 credits/month free, no card.
 
 Example:
 - `researchbuddy setup`
-- `researchbuddy setup --provider chrome`
+- `researchbuddy setup --provider exa`
 
 ## `researchbuddy start "<prompt>" --domain services|product|dining|tech|science|business|general [--x off|small|medium|large] [--json]`
 Start a new research prompt in the background and make it current.
 
-- Refuses to start when another ResearchBuddy run is already active, or when no search key is set and Chrome is not chosen.
+- Refuses to start when another ResearchBuddy run is already active, or when no search provider key is set.
 - Returns the run ID, PID, log path, and exact status/watch commands.
 - Writes artifacts under `~/.researchbuddy/storage/<run_id>/` by default.
 - Use `--json` when another agent or script needs the startup response.
@@ -80,12 +79,11 @@ Example:
 - `researchbuddy watch`
 - `researchbuddy watch --interval 2 --timeout 900`
 
-## `researchbuddy doctor [--fix] [--skip-playwright]`
+## `researchbuddy doctor [--fix]`
 Check whether the current machine is ready to run the CLI, and optionally fix local setup gaps.
 
-- Validates the search provider (an API key, or Chrome and its profile), X lane readiness, required binaries, Codex auth, and writable storage paths.
-- Use `--fix` to run setup before the final report when local dependencies need remediation.
-- Reports current-run health and repairs stale in-progress run records when `--fix` is used.
+- Validates the search provider API key, X lane readiness, local agent harness (`codex`, `claude`, or `amp`), Chromium binary (for fallback page reading), `ffmpeg`, and writable storage/database paths.
+- Use `--fix` to prepare storage/database and repair stale in-progress run records before the final report.
 
 Example:
 - `researchbuddy doctor`
@@ -124,15 +122,14 @@ Set these in the environment or in `~/.researchbuddy/.env`.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SEARCH_PROVIDER` | first key found | `exa`, `tavily`, `firecrawl` or `chrome` |
-| `SEARCH_QUERY_BUDGET` | 40 | Web searches per run with an API |
-| `CHROME_SEARCH_QUERY_BUDGET` | 15 | Web searches per run with Chrome (2 to 40) |
+| `SEARCH_PROVIDER` | first key found | `exa`, `tavily`, or `firecrawl` |
+| `SEARCH_QUERY_BUDGET` | 40 | Web searches per run |
 | `REFINEMENT_ROUNDS` | 3 | Rounds of follow-up searches per lane, 1 to 6 |
 | `X_LANE_SIZE` | by domain | `off`, `small`, `medium` or `large` |
 | `X_BEARER_TOKEN` | none | X API token. Also read from `~/.env`, where `x-cli` keeps it |
 | `EVIDENCE_MAX_CHARS` | 3600 | Text kept from each source |
 | `SYNTHESIS_VERIFY_CITATIONS` | false | Check cited statements against their sources with a fast model |
-| `SYNTHESIS_GAP_CLOSURE_ENABLED` | false | Up to 4 more searches for open questions. Not used with Chrome |
+| `SYNTHESIS_GAP_CLOSURE_ENABLED` | false | Up to 4 more searches for open questions |
 
 ## Run files
 

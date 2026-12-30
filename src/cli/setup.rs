@@ -6,7 +6,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Args;
 
 use crate::config::{resolve_x_token_in_env, SearchProviderSetting, Settings};
@@ -14,8 +14,6 @@ use crate::domain::SearchProviderName;
 use crate::providers::browser::build_http_client;
 use crate::providers::media::x::XPlan;
 use crate::providers::search::SearchProvider;
-
-const CHROME_CAVEAT: &str = "Less accurate. Fewer searches (15/run), ~3 in 10 pages fail to read without provider text, slower, Google may pause for a human check, and Google's terms restrict automated searches.";
 
 #[derive(Args, Debug)]
 pub struct SetupArgs {
@@ -40,7 +38,7 @@ pub async fn run_setup(args: SetupArgs, settings: &Settings) -> Result<i32> {
     let interactive = args.provider.is_none();
     ensure!(
         !interactive || io::stdin().is_terminal(),
-        "setup asks questions, so it needs a terminal. For scripts, pass --provider exa|tavily|firecrawl|chrome"
+        "setup asks questions, so it needs a terminal. For scripts, pass --provider exa|tavily|firecrawl"
     );
     let provider = match args.provider {
         Some(provider) => provider,
@@ -65,14 +63,13 @@ pub async fn run_setup(args: SetupArgs, settings: &Settings) -> Result<i32> {
 
     let mut chosen = settings.clone();
     chosen.search_provider = SearchProviderSetting::Explicit(provider);
-    match (provider.env_key_name(), &new_key) {
-        (Some(_), Some(key)) => chosen.set_search_provider_api_key(provider, key),
-        (Some(name), None) => ensure!(
+    let key_name = provider.env_key_name();
+    match &new_key {
+        Some(key) => chosen.set_search_provider_api_key(provider, key),
+        None => ensure!(
             !settings.search_provider_api_key(provider).is_empty(),
-            "no {name} is configured: pass --api-key"
+            "no {key_name} is configured: pass --api-key"
         ),
-        (None, Some(_)) => bail!("{provider} needs no API key"),
-        (None, None) => println!("{CHROME_CAVEAT}\n"),
     }
 
     if args.skip_test {
@@ -86,7 +83,9 @@ pub async fn run_setup(args: SetupArgs, settings: &Settings) -> Result<i32> {
     }
 
     let mut values = vec![("SEARCH_PROVIDER", provider.as_str())];
-    values.extend(provider.env_key_name().zip(new_key.as_deref()));
+    if let Some(key) = new_key.as_deref() {
+        values.push((key_name, key));
+    }
     values.extend(x_token.as_deref().map(|token| ("X_BEARER_TOKEN", token)));
     let path = settings.data_dir.join(".env");
     update_env_file(&path, &values)?;
@@ -128,23 +127,20 @@ fn process_env_override(
 async fn test_search(settings: &Settings) -> Result<()> {
     let provider = SearchProvider::from_settings(build_http_client()?, settings)?;
     let result = provider.search("deep research tools", 1).await;
-    provider.close().await;
     ensure!(!result?.hits.is_empty(), "the search returned no results");
     Ok(())
 }
 
 fn ask_provider() -> Result<SearchProviderName> {
-    println!("How should ResearchBuddy search the web?");
+    println!("How should ResearchBuddy search the web? (All three offer a monthly $0 free tier with no credit card.)");
     for (number, provider) in (1..).zip(SearchProviderName::ALL) {
         let about = match provider {
-            SearchProviderName::Exa => "Exa (recommended)",
-            SearchProviderName::Tavily => "Tavily (free tier, no card)",
-            SearchProviderName::Firecrawl => "Firecrawl (free tier, no card)",
-            SearchProviderName::Chrome => "Chrome browser, no API key",
+            SearchProviderName::Exa => "Exa (recommended — $10/mo free, no card)",
+            SearchProviderName::Tavily => "Tavily (1,000 credits/mo free, no card)",
+            SearchProviderName::Firecrawl => "Firecrawl (1,000 credits/mo free, no card)",
         };
         println!("  {number}. {about}");
     }
-    println!("     {CHROME_CAVEAT}");
     loop {
         let answer = ask("Choice [1]: ")?;
         if let Some(provider) = parse_choice(&answer) {
@@ -168,13 +164,12 @@ fn parse_choice(answer: &str) -> Option<SearchProviderName> {
     }
 }
 
-/// A new key, or `None` to keep the configured one or when none is needed.
+/// A new key, or `None` to keep the configured one.
 fn ask_api_key(provider: SearchProviderName, settings: &Settings) -> Result<Option<String>> {
-    let (Some(name), Some(signup)) = (provider.env_key_name(), provider.signup_url()) else {
-        return Ok(None);
-    };
+    let name = provider.env_key_name();
+    let signup = provider.signup_url();
     if settings.search_provider_api_key(provider).is_empty() {
-        println!("\nGet a key at {signup}");
+        println!("\nGet a free API key at {signup}");
         let key = ask_optional_secret(&format!("{name}: "), name)?;
         ensure!(key.is_some(), "no key entered, so nothing was saved");
         return Ok(key);
@@ -290,9 +285,9 @@ mod tests {
     #[test]
     fn menu_accepts_numbers_names_and_enter() {
         assert_eq!(parse_choice(""), Some(SearchProviderName::Exa));
-        assert_eq!(parse_choice("4"), Some(SearchProviderName::Chrome));
+        assert_eq!(parse_choice("3"), Some(SearchProviderName::Firecrawl));
         assert_eq!(parse_choice("Tavily"), Some(SearchProviderName::Tavily));
-        for wrong in ["0", "5", "bing"] {
+        for wrong in ["0", "4", "chrome", "bing"] {
             assert_eq!(parse_choice(wrong), None);
         }
     }

@@ -150,7 +150,6 @@ pub async fn run_review(
     .await;
 
     deps.browser.close().await;
-    deps.search_provider.close().await;
 
     match outcome {
         Ok(synthesis_markdown) => {
@@ -243,8 +242,7 @@ async fn execute_review_pipeline(
     );
     let search_budgets = allocate_search_query_budgets(
         &lanes,
-        deps.search_provider
-            .lane_query_budget(&deps.settings, usize::from(pod_limit > 0)),
+        deps.settings.search_query_budget,
         deps.settings.search_query_budget_per_lane,
     );
 
@@ -342,8 +340,7 @@ async fn execute_review_pipeline(
         bail!("no evidence from non-X sources fits the synthesis token limits; withholding unsupported synthesis");
     }
     let mut summaries = synthesize_lanes(synthesis, packets).await?;
-    // Gap searches are on top of the budget, which Chrome's limit does not allow.
-    if deps.settings.synthesis_gap_closure_enabled && !deps.search_provider.is_browser() {
+    if deps.settings.synthesis_gap_closure_enabled {
         let first_new = evidence.lanes.len();
         if let Some(lane) = close_gaps(&ctx, synthesis, &summaries).await {
             evidence.add_lane(&ctx, &lane);
@@ -354,10 +351,7 @@ async fn execute_review_pipeline(
     if summaries.is_empty() {
         bail!("no source fits the synthesis token limits; withholding unsupported synthesis");
     }
-    let report = synthesize_report(synthesis, summaries).await?;
-    let mut parts = deps.search_provider.report_notes();
-    parts.push(report);
-    let synthesis_markdown = parts.join("\n\n");
+    let synthesis_markdown = synthesize_report(synthesis, summaries).await?;
 
     info!("Synthesis complete");
 

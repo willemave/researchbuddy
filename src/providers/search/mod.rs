@@ -1,5 +1,4 @@
 //! Search APIs used by the research lanes. Each provider shares its HTTP connection pool.
-use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::Client;
@@ -9,14 +8,9 @@ use serde_json::{json, Value};
 use crate::config::Settings;
 use crate::domain::SearchProviderName;
 
-mod chrome;
 mod limiter;
 
-pub use chrome::{ChromeSearch, SearchWindow, ACCURACY_NOTE};
 pub use limiter::*;
-
-/// One search per 8 seconds, about the pace of a person reading result pages.
-const CHROME_MAX_QPS: f64 = 1.0 / 8.0;
 
 const TAVILY_USD_PER_CREDIT: f64 = 0.008;
 
@@ -41,19 +35,11 @@ pub enum SearchBackend {
 
 /// A search API with a key.
 #[derive(Clone)]
-pub struct ApiSearch {
+pub struct SearchProvider {
     client: Client,
     backend: SearchBackend,
     api_key: String,
     base_url: String,
-}
-
-/// Where web searches run.
-#[derive(Clone)]
-pub enum SearchProvider {
-    Api(ApiSearch),
-    /// Google in a visible Chrome window.
-    Chrome(Arc<ChromeSearch>),
 }
 
 /// One call to a keyless or native search (Reddit, Hacker News). A page may have no hits.
@@ -345,6 +331,22 @@ impl SearchBackend {
 }
 
 impl SearchProvider {
+    pub fn new(client: Client, backend: SearchBackend, api_key: String) -> Self {
+        let base_url = backend.base_url().to_string();
+        Self {
+            client,
+            backend,
+            api_key,
+            base_url,
+        }
+    }
+
+    /// Send every call (search and content) to another host, for offline tests.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_url = base_url.into();
+        self
+    }
+
     pub fn from_settings(client: Client, settings: &Settings) -> Result<Self> {
         let provider = settings.ready_search_provider()?;
         let backend = match provider {
@@ -369,64 +371,26 @@ impl SearchProvider {
                 country: settings.firecrawl_country.clone(),
                 location: settings.firecrawl_location.clone(),
             },
-            SearchProviderName::Chrome => {
-                let chrome = ChromeSearch::with_profile(settings.chrome_profile_dir());
-                return Ok(Self::Chrome(Arc::new(chrome)));
-            }
         };
         let api_key = settings.search_provider_api_key(provider);
-        Ok(Self::Api(ApiSearch::new(client, backend, api_key.into())))
+        Ok(Self::new(client, backend, api_key.into()))
     }
 
     pub fn name(&self) -> &'static str {
-        match self {
-            Self::Api(api) => api.backend.name(),
-            Self::Chrome(_) => SearchProviderName::Chrome.as_str(),
-        }
-    }
-
-    pub fn is_browser(&self) -> bool {
-        matches!(self, Self::Chrome(_))
+        self.backend.name()
     }
 
     /// Whether the provider can also return the text of a page.
     pub fn returns_page_text(&self) -> bool {
-        !self.is_browser()
+        true
     }
 
     pub fn supports_categories(&self) -> bool {
-        matches!(self, Self::Api(api) if matches!(api.backend, SearchBackend::Exa { .. }))
-    }
-
-    /// Whether long `OR` suffixes help. Google treats them as part of the question.
-    pub fn supports_query_suffix(&self) -> bool {
-        !self.is_browser()
+        matches!(self.backend, SearchBackend::Exa { .. })
     }
 
     pub fn limiter(&self) -> SearchLimiter {
-        match self {
-            Self::Api(_) => SearchLimiter::default(),
-            Self::Chrome(_) => SearchLimiter::new(1, CHROME_MAX_QPS),
-        }
-    }
-
-    /// Searches the lanes may share. `other_searches` run outside the lanes: they are on top of
-    /// an API's budget, but Chrome's limit covers the whole run.
-    pub fn lane_query_budget(&self, settings: &Settings, other_searches: usize) -> usize {
-        match self {
-            Self::Api(_) => settings.search_query_budget,
-            Self::Chrome(_) => settings
-                .chrome_search_query_budget
-                .saturating_sub(other_searches),
-        }
-    }
-
-    /// Warnings for the top of the report.
-    pub fn report_notes(&self) -> Vec<String> {
-        match self {
-            Self::Api(_) => Vec::new(),
-            Self::Chrome(chrome) => chrome.report_notes(),
-        }
+        SearchLimiter::default()
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<SearchPage> {
@@ -440,50 +404,6 @@ impl SearchProvider {
         category: Option<&str>,
     ) -> Result<SearchPage> {
         ensure!(!query.trim().is_empty(), "search query is empty");
-        match self {
-            Self::Api(api) => api.search(query, limit, category).await,
-            Self::Chrome(chrome) => chrome.search(query, limit).await,
-        }
-    }
-
-    /// Read one page through the provider. Fails when it does not return page text.
-    pub async fn fetch_url_content(&self, url: &str) -> Result<UrlContent> {
-        match self {
-            Self::Api(api) => api.fetch_url_content(url).await,
-            Self::Chrome(_) => bail!("browser searches return no page text"),
-        }
-    }
-
-    pub async fn close(&self) {
-        if let Self::Chrome(chrome) = self {
-            chrome.close().await;
-        }
-    }
-}
-
-impl ApiSearch {
-    pub fn new(client: Client, backend: SearchBackend, api_key: String) -> Self {
-        let base_url = backend.base_url().to_string();
-        Self {
-            client,
-            backend,
-            api_key,
-            base_url,
-        }
-    }
-
-    /// Send every call (search and content) to another host, for offline tests.
-    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into();
-        self
-    }
-
-    async fn search(
-        &self,
-        query: &str,
-        limit: usize,
-        category: Option<&str>,
-    ) -> Result<SearchPage> {
         let (requested, body) = self.backend.payload(query, limit, category);
         ensure!(requested > 0, "search limit must be positive");
         let data = self.post("/search", &body).await?;
@@ -491,7 +411,7 @@ impl ApiSearch {
     }
 
     /// Read one page through the provider's URL-to-content API.
-    async fn fetch_url_content(&self, url: &str) -> Result<UrlContent> {
+    pub async fn fetch_url_content(&self, url: &str) -> Result<UrlContent> {
         let (path, body) = self.backend.content_request(url);
         let data = self.post(path, &body).await?;
         Ok(self.backend.parse_content(&data))
@@ -575,9 +495,9 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let page = ApiSearch::new(client.clone(), backend, "test".into())
+            let page = SearchProvider::new(client.clone(), backend, "test".into())
                 .with_base_url(server.uri())
-                .search("test", 10, None)
+                .search_with_category("test", 10, None)
                 .await
                 .unwrap();
             assert_eq!(page.hits[0].markdown.as_deref(), Some(document));
@@ -644,7 +564,7 @@ mod tests {
                 .expect(1)
                 .mount(&server)
                 .await;
-            let content = ApiSearch::new(Client::new(), backend, "test".into())
+            let content = SearchProvider::new(Client::new(), backend, "test".into())
                 .with_base_url(server.uri())
                 .fetch_url_content(url)
                 .await
@@ -665,15 +585,13 @@ mod tests {
             ("EXA_MAX_CHARACTERS".into(), "4000".into()),
         ]));
         let provider = SearchProvider::from_settings(Client::new(), &settings).unwrap();
-        let SearchProvider::Api(ApiSearch { backend, .. }) = provider else {
-            panic!("exa is an API");
-        };
-        let (_, payload) = backend.payload("q", 10, None);
+        let (_, payload) = provider.backend.payload("q", 10, None);
         assert_eq!(
             payload["contents"],
             json!({"highlights":{"maxCharacters":4000}})
         );
-        let page = backend
+        let page = provider
+            .backend
             .parse(
                 "q",
                 10,

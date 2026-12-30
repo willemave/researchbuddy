@@ -369,9 +369,7 @@ impl LaneRun<'_> {
         let ctx = self.ctx;
         let settings = &ctx.deps.settings;
         let is_seed_round = round == SEED_ROUND;
-        let shape_seeds = is_seed_round
-            && settings.query_shaping_enabled
-            && ctx.deps.search_provider.supports_query_suffix();
+        let shape_seeds = is_seed_round && settings.query_shaping_enabled;
 
         // Keep the first seed query as written for primary-source precision, and add the
         // profile suffix to the others for breadth. Refinement queries target one gap each.

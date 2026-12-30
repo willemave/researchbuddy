@@ -1,6 +1,5 @@
 //! HTTP static fetch and lazy `chromiumoxide` browser fallback behind a clean trait.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -68,31 +67,29 @@ pub trait BrowserFetcher: Send + Sync {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum WindowMode<'a> {
+enum WindowMode {
     Hidden,
     Visible,
-    /// Visible, with cookies and settings kept in this folder.
-    Profile(&'a Path),
 }
 
-pub(crate) struct BrowserHandle {
+struct BrowserHandle {
     browser: Browser,
     handler: tokio::task::JoinHandle<()>,
     /// Deleted when the browser is dropped.
-    _temporary_profile: Option<TempDir>,
+    _temporary_profile: TempDir,
 }
 
 impl BrowserHandle {
-    pub(crate) fn is_alive(&self) -> bool {
+    fn is_alive(&self) -> bool {
         !self.handler.is_finished()
     }
 
-    pub(crate) async fn new_page(&self, url: &str) -> Result<Page> {
+    async fn new_page(&self, url: &str) -> Result<Page> {
         Ok(self.browser.new_page(url).await?)
     }
 
-    /// Ask Chrome to quit, so it saves its profile. It is killed if it does not answer.
-    pub(crate) async fn close(mut self) {
+    /// Ask Chrome to quit, so it shuts down cleanly. It is killed if it does not answer.
+    async fn close(mut self) {
         let quit = async {
             let _ = self.browser.close().await;
             let _ = self.browser.wait().await;
@@ -102,19 +99,11 @@ impl BrowserHandle {
     }
 }
 
-pub(crate) async fn launch_browser(mode: WindowMode<'_>) -> Result<BrowserHandle> {
+async fn launch_browser(mode: WindowMode) -> Result<BrowserHandle> {
     // Two browsers cannot share a profile, and a hidden and a visible one may be open together.
-    let temporary_profile = match mode {
-        WindowMode::Hidden | WindowMode::Visible => Some(TempDir::new()?),
-        WindowMode::Profile(_) => None,
-    };
-    let mut builder = BrowserConfig::builder();
-    match (mode, &temporary_profile) {
-        (WindowMode::Profile(dir), _) => builder = builder.user_data_dir(dir),
-        (_, Some(dir)) => builder = builder.user_data_dir(dir.path()),
-        (_, None) => {}
-    }
-    if !matches!(mode, WindowMode::Hidden) {
+    let temporary_profile = TempDir::new()?;
+    let mut builder = BrowserConfig::builder().user_data_dir(temporary_profile.path());
+    if matches!(mode, WindowMode::Visible) {
         builder = builder.with_head();
     }
     let config = builder

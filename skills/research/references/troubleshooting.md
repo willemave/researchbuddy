@@ -28,7 +28,7 @@ Symptom:
 - `researchbuddy start` stops with `web search needs EXA_API_KEY, which is not set` (or another provider's key).
 
 Fix:
-- Ask the user to run `researchbuddy setup`. Do not choose Chrome for them.
+- Ask the user to run `researchbuddy setup` to add a free API key (Exa, Tavily, or Firecrawl — all three have monthly $0 free tiers with no credit card).
 
 ## `codex` missing or not authenticated
 
@@ -59,28 +59,17 @@ OpenClaw-first fix:
 Manual fix:
 - Run `researchbuddy setup --provider exa|tavily|firecrawl --api-key <key>`.
 - Or set `SEARCH_PROVIDER` plus the matching key (`EXA_API_KEY`, `TAVILY_API_KEY` or `FIRECRAWL_API_KEY`) in the environment.
-- Without a key, `researchbuddy setup --provider chrome` searches Google in a visible Chrome window. It is less accurate, so ask the user first.
 - Rerun `researchbuddy doctor`.
-
-## A Chrome run stops at a human check
-
-Symptom:
-- `worker.log` says that Google is asking for a human check.
-
-Fix:
-- Ask the user to clear it in the Chrome window within 3 minutes. Never try to solve it for them.
-- If the time ran out, the report says so at the top. Start the run again later, or set up an API key.
 
 Do not store provider secrets in skill files, docs, or chat logs.
 
-## Playwright browsers missing
+## Chromium missing for fallback page reading
 
 Symptom:
-- `researchbuddy doctor` reports `playwright browsers` failed.
+- `researchbuddy doctor` reports Chromium/Chrome not found.
 
 Fix:
-- Run `researchbuddy doctor --fix`.
-- The fix installs Chromium into the same Python/uv tool runtime that executes ResearchBuddy.
+- Install Google Chrome or Chromium so ResearchBuddy can fall back to browser rendering when static HTTP and provider content APIs cannot read a page.
 
 ## Unexpected files in an OpenClaw workspace
 

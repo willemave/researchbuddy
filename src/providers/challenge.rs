@@ -44,12 +44,7 @@ const TEXT_MARKERS: &[&str] = &[
 /// Why this HTML is a block page, or `None` when it looks like real content.
 pub fn html_challenge(html: &str) -> Option<&'static str> {
     let document = Html::parse_document(html);
-    let text = visible_text(&document);
-    html_challenge_doc(&document, &text)
-}
-
-/// Same check when the caller has already parsed the document and extracted its visible text.
-pub fn html_challenge_doc(document: &Html, visible: &str) -> Option<&'static str> {
+    let visible = visible_text(&document);
     if visible.chars().count() > MAX_CHALLENGE_TEXT_CHARS {
         return None;
     }
@@ -58,7 +53,7 @@ pub fn html_challenge_doc(document: &Html, visible: &str) -> Option<&'static str
         .and_then(|selector| document.select(&selector).next())
         .map(|el| el.text().collect::<String>())
         .unwrap_or_default();
-    find_marker(&title, TITLE_MARKERS).or_else(|| find_marker(visible, TEXT_MARKERS))
+    find_marker(&title, TITLE_MARKERS).or_else(|| find_marker(&visible, TEXT_MARKERS))
 }
 
 /// Same check for text a search provider returned for a page.
