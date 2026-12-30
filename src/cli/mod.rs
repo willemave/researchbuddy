@@ -544,6 +544,21 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
     Ok(0)
 }
 
+async fn run_new_review(
+    request: &ReviewRunRequest,
+    deps: &ReviewDeps,
+) -> Result<crate::domain::ReviewRunResult> {
+    run_review(request, deps, None, true).await
+}
+
+async fn run_admitted_review(
+    request: &ReviewRunRequest,
+    deps: &ReviewDeps,
+    run_id: String,
+) -> Result<crate::domain::ReviewRunResult> {
+    run_review(request, deps, Some(run_id), false).await
+}
+
 async fn handle_foreground_run(args: StartArgs, settings: Settings) -> Result<i32> {
     let prompt = resolve_text_input(
         args.prompt.as_deref(),
@@ -554,7 +569,7 @@ async fn handle_foreground_run(args: StartArgs, settings: Settings) -> Result<i3
     let llm: Arc<dyn LlmRunner> = Arc::new(LocalHarnessRunner::new(settings.clone()));
     let reporter = Arc::new(StdoutReporter::new());
     let deps = ReviewDeps::from_settings(settings, llm, reporter, request.headful)?;
-    let result = run_review(&request, &deps, None, true).await?;
+    let result = run_new_review(&request, &deps).await?;
     deps.storage.set_current_run_id(&result.run_id, "default")?;
     println!("{}", result.synthesis_markdown);
     Ok(0)
@@ -586,7 +601,7 @@ async fn handle_worker(args: WorkerArgs, settings: Settings) -> Result<i32> {
         let reporter = Arc::new(StdoutReporter::new());
         let deps = ReviewDeps::from_settings(settings, llm, reporter, request.headful)?;
 
-        run_review(&request, &deps, Some(run_id.clone()), false).await?;
+        run_admitted_review(&request, &deps, run_id.clone()).await?;
         Ok(())
     }
     .await;

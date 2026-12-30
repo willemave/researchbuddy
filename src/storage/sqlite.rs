@@ -322,20 +322,19 @@ impl Storage {
 
     pub fn fetch_run_stats(&self, run_id: &str) -> Result<(usize, usize, usize)> {
         let conn = self.open()?;
-        let total: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM urls WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )?;
-        let fetched: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM urls WHERE run_id = ?1 AND status = ?2",
-            params![run_id, UrlStatus::Fetched.as_str()],
-            |r| r.get(0),
-        )?;
-        let failed: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM urls WHERE run_id = ?1 AND status = ?2",
-            params![run_id, UrlStatus::Failed.as_str()],
-            |r| r.get(0),
+        let (total, fetched, failed): (i64, i64, i64) = conn.query_row(
+            "SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN status = ?2 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN status = ?3 THEN 1 ELSE 0 END), 0)
+             FROM urls
+             WHERE run_id = ?1",
+            params![
+                run_id,
+                UrlStatus::Fetched.as_str(),
+                UrlStatus::Failed.as_str()
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         Ok((total as usize, fetched as usize, failed as usize))
     }
@@ -559,6 +558,37 @@ mod tests {
             )
             .unwrap();
         assert_eq!(storage.fetch_run_stats("run-1").unwrap(), (1, 1, 0));
+
+        // Verify empty, mixed pending/fetched/failed counts under the single aggregate query.
+        assert_eq!(storage.fetch_run_stats("missing-run").unwrap(), (0, 0, 0));
+        storage
+            .insert_urls(&[
+                UrlRecord {
+                    run_id: "run-1".into(),
+                    url: "https://example.com/b".into(),
+                    title: None,
+                    source_query: "Lane: q".into(),
+                    status: UrlStatus::Pending,
+                    html_path: None,
+                    markdown_path: None,
+                    error: None,
+                },
+                UrlRecord {
+                    run_id: "run-1".into(),
+                    url: "https://example.com/c".into(),
+                    title: None,
+                    source_query: "Lane: q".into(),
+                    status: UrlStatus::Pending,
+                    html_path: None,
+                    markdown_path: None,
+                    error: None,
+                },
+            ])
+            .unwrap();
+        storage
+            .mark_url_failed("run-1", "https://example.com/c", "403")
+            .unwrap();
+        assert_eq!(storage.fetch_run_stats("run-1").unwrap(), (3, 1, 1));
 
         storage
             .update_run_status("run-1", RunStatus::Completed)

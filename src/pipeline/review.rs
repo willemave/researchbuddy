@@ -372,6 +372,103 @@ async fn execute_review_pipeline(
     Ok(synthesis_markdown)
 }
 
+trait TranscriptItem {
+    fn url(&self) -> &str;
+    fn title(&self) -> Option<&str>;
+    fn transcript(&self) -> &str;
+    fn set_transcript(&mut self, text: String);
+}
+
+impl TranscriptItem for YouTubeTranscript {
+    fn url(&self) -> &str {
+        &self.url
+    }
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+    fn transcript(&self) -> &str {
+        &self.transcript
+    }
+    fn set_transcript(&mut self, text: String) {
+        self.transcript = text;
+    }
+}
+
+impl TranscriptItem for PodcastTranscript {
+    fn url(&self) -> &str {
+        &self.url
+    }
+    fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+    fn transcript(&self) -> &str {
+        &self.transcript
+    }
+    fn set_transcript(&mut self, text: String) {
+        self.transcript = text;
+    }
+}
+
+struct TranscriptSummaryConfig<'a> {
+    enabled: bool,
+    source_label: &'a str,
+    model: &'a str,
+    concurrency: usize,
+    max_chars: usize,
+}
+
+async fn summarize_transcripts<T: TranscriptItem>(
+    transcripts: Vec<T>,
+    config: TranscriptSummaryConfig<'_>,
+    llm: &Arc<dyn LlmRunner>,
+    usage_tracker: &UsageTracker,
+) -> Vec<T> {
+    if transcripts.is_empty() || !config.enabled {
+        return transcripts;
+    }
+    let sem = Arc::new(Semaphore::new(config.concurrency.max(1)));
+    let futs = transcripts.into_iter().map(|mut item| {
+        let sem = sem.clone();
+        let llm = llm.clone();
+        let model = config.model.to_string();
+        let max_chars = config.max_chars;
+        let source_label = config.source_label;
+        async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let prompt = build_transcript_summary_prompt(
+                item.transcript(),
+                item.title(),
+                item.url(),
+                source_label,
+            );
+            let usage = match llm
+                .run(LlmRequest::text(prompt, Some(model.clone())).with_tier(ModelTier::Fast))
+                .await
+            {
+                Ok(resp) if !resp.message.trim().is_empty() => {
+                    item.set_transcript(clip_chars(&resp.message, max_chars));
+                    Some((resp.usage, model))
+                }
+                _ => {
+                    let clipped = clip_chars(item.transcript(), max_chars);
+                    item.set_transcript(clipped);
+                    None
+                }
+            };
+            (item, usage)
+        }
+    });
+    let results = join_all(futs).await;
+    let mut out = Vec::with_capacity(results.len());
+    for (item, usage) in results {
+        if let Some((u, model)) = usage {
+            usage_tracker.add_llm(&u, Some(&model));
+        }
+        out.push(item);
+    }
+    out
+}
+
 async fn collect_youtube_transcripts(
     prompt: &str,
     run_paths: &RunPaths,
@@ -385,7 +482,7 @@ async fn collect_youtube_transcripts(
         return Vec::new();
     }
     let query = build_media_query(prompt, profile, "youtube");
-    let mut transcripts = transcribe_youtube_videos_with_timeout(
+    let transcripts = transcribe_youtube_videos_with_timeout(
         &query,
         max_videos,
         &run_paths.videos,
@@ -395,46 +492,19 @@ async fn collect_youtube_transcripts(
     )
     .await;
 
-    if !transcripts.is_empty() && settings.youtube_summarize_transcripts {
-        let sem = Arc::new(Semaphore::new(settings.youtube_summary_concurrency.max(1)));
-        let futs = transcripts.into_iter().map(|mut item| {
-            let sem = sem.clone();
-            let llm = llm.clone();
-            let model = settings.youtube_summary_model.clone();
-            let max_chars = settings.youtube_transcript_max_chars;
-            async move {
-                let _permit = sem.acquire_owned().await.ok();
-                let prompt = build_transcript_summary_prompt(
-                    &item.transcript,
-                    item.title.as_deref(),
-                    &item.url,
-                    "YouTube",
-                );
-                let usage = match llm
-                    .run(LlmRequest::text(prompt, Some(model.clone())).with_tier(ModelTier::Fast))
-                    .await
-                {
-                    Ok(resp) if !resp.message.trim().is_empty() => {
-                        item.transcript = clip_chars(&resp.message, max_chars);
-                        Some((resp.usage, model))
-                    }
-                    _ => {
-                        item.transcript = clip_chars(&item.transcript, max_chars);
-                        None
-                    }
-                };
-                (item, usage)
-            }
-        });
-        let results = join_all(futs).await;
-        transcripts = Vec::with_capacity(results.len());
-        for (item, usage) in results {
-            if let Some((u, model)) = usage {
-                usage_tracker.add_llm(&u, Some(&model));
-            }
-            transcripts.push(item);
-        }
-    }
+    let transcripts = summarize_transcripts(
+        transcripts,
+        TranscriptSummaryConfig {
+            enabled: settings.youtube_summarize_transcripts,
+            source_label: "YouTube",
+            model: &settings.youtube_summary_model,
+            concurrency: settings.youtube_summary_concurrency,
+            max_chars: settings.youtube_transcript_max_chars,
+        },
+        &llm,
+        usage_tracker,
+    )
+    .await;
 
     if !transcripts.is_empty() {
         usage_tracker.add_source("youtube", transcripts.len());
@@ -473,7 +543,7 @@ async fn collect_podcast_transcripts(
         return Vec::new();
     }
 
-    let mut transcripts = transcribe_podcast_episodes_with_timeout(
+    let transcripts = transcribe_podcast_episodes_with_timeout(
         &deps.http_client,
         &episodes,
         &run_paths.videos,
@@ -483,48 +553,19 @@ async fn collect_podcast_transcripts(
     )
     .await;
 
-    if !transcripts.is_empty() && deps.settings.podcast_summarize_transcripts {
-        let sem = Arc::new(Semaphore::new(
-            deps.settings.podcast_summary_concurrency.max(1),
-        ));
-        let futs = transcripts.into_iter().map(|mut item| {
-            let sem = sem.clone();
-            let llm = deps.llm.clone();
-            let model = deps.settings.podcast_summary_model.clone();
-            let max_chars = deps.settings.podcast_transcript_max_chars;
-            async move {
-                let _permit = sem.acquire_owned().await.ok();
-                let prompt = build_transcript_summary_prompt(
-                    &item.transcript,
-                    item.title.as_deref(),
-                    &item.url,
-                    "podcast",
-                );
-                let usage = match llm
-                    .run(LlmRequest::text(prompt, Some(model.clone())).with_tier(ModelTier::Fast))
-                    .await
-                {
-                    Ok(resp) if !resp.message.trim().is_empty() => {
-                        item.transcript = clip_chars(&resp.message, max_chars);
-                        Some((resp.usage, model))
-                    }
-                    _ => {
-                        item.transcript = clip_chars(&item.transcript, max_chars);
-                        None
-                    }
-                };
-                (item, usage)
-            }
-        });
-        let results = join_all(futs).await;
-        transcripts = Vec::with_capacity(results.len());
-        for (item, usage) in results {
-            if let Some((u, model)) = usage {
-                usage_tracker.add_llm(&u, Some(&model));
-            }
-            transcripts.push(item);
-        }
-    }
+    let transcripts = summarize_transcripts(
+        transcripts,
+        TranscriptSummaryConfig {
+            enabled: deps.settings.podcast_summarize_transcripts,
+            source_label: "podcast",
+            model: &deps.settings.podcast_summary_model,
+            concurrency: deps.settings.podcast_summary_concurrency,
+            max_chars: deps.settings.podcast_transcript_max_chars,
+        },
+        &deps.llm,
+        usage_tracker,
+    )
+    .await;
 
     if !transcripts.is_empty() {
         usage_tracker.add_source("podcast", transcripts.len());
@@ -770,5 +811,96 @@ mod tests {
 
         let search_budgets = allocate_search_query_budgets(&allocated, 7, 5);
         assert_eq!(search_budgets.iter().sum::<usize>(), 7);
+    }
+
+    #[tokio::test]
+    async fn summarize_transcripts_handles_disabled_summary_blank_error_and_usage() {
+        use crate::domain::LlmUsage;
+        use crate::llm::LlmResponse;
+
+        struct StubLlm;
+        #[async_trait::async_trait]
+        impl LlmRunner for StubLlm {
+            async fn run(&self, req: LlmRequest) -> Result<LlmResponse> {
+                if req.prompt.contains("https://ok.test") {
+                    return Ok(LlmResponse {
+                        message: "Concise summary of the test".into(),
+                        usage: LlmUsage {
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            requests: 1,
+                            cached_input_tokens: 0,
+                        },
+                        thread_id: None,
+                    });
+                }
+                if req.prompt.contains("https://blank.test") {
+                    return Ok(LlmResponse {
+                        message: "   \n ".into(),
+                        usage: LlmUsage {
+                            input_tokens: 50,
+                            output_tokens: 1,
+                            requests: 1,
+                            cached_input_tokens: 0,
+                        },
+                        thread_id: None,
+                    });
+                }
+                bail!("simulated llm failure")
+            }
+        }
+
+        let make = |url: &str, text: &str| YouTubeTranscript {
+            url: url.into(),
+            title: Some("Title".into()),
+            transcript: text.into(),
+        };
+        let llm: Arc<dyn LlmRunner> = Arc::new(StubLlm);
+
+        // Disabled mode preserves original transcripts and records zero LLM calls.
+        let usage = UsageTracker::new();
+        let disabled = summarize_transcripts(
+            vec![make("https://ok.test", "Original raw transcript text")],
+            TranscriptSummaryConfig {
+                enabled: false,
+                source_label: "YouTube",
+                model: "fast-model",
+                concurrency: 2,
+                max_chars: 12,
+            },
+            &llm,
+            &usage,
+        )
+        .await;
+        assert_eq!(disabled[0].transcript, "Original raw transcript text");
+        assert_eq!(usage.snapshot().requests, 0);
+
+        // Enabled mode summarizes valid items, clips raw fallback on blank/error, and accounts usage.
+        let usage = UsageTracker::new();
+        let summarized = summarize_transcripts(
+            vec![
+                make("https://ok.test", "Raw ok transcript"),
+                make("https://blank.test", "Raw blank fallback transcript"),
+                make("https://err.test", "Raw error fallback transcript"),
+            ],
+            TranscriptSummaryConfig {
+                enabled: true,
+                source_label: "YouTube",
+                model: "fast-model",
+                concurrency: 2,
+                max_chars: 15,
+            },
+            &llm,
+            &usage,
+        )
+        .await;
+        assert_eq!(summarized[0].transcript, "Concise summary");
+        assert_eq!(summarized[1].transcript, "Raw blank fallb");
+        assert_eq!(summarized[2].transcript, "Raw error fallb");
+        let snap = usage.snapshot();
+        assert_eq!(snap.requests, 1);
+        assert_eq!(snap.input_tokens, 100);
+        assert_eq!(snap.output_tokens, 20);
+        assert!(snap.per_model.contains_key("fast-model"));
     }
 }
