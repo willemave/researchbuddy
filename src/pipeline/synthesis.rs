@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use futures_util::stream::{self, StreamExt, TryStreamExt};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -16,7 +16,9 @@ use crate::llm::{
     ModelTier,
 };
 use crate::pipeline::citation_check::flag_unsupported_citations;
-use crate::pipeline::citations::{bind_and_verify_citations, SourceCatalog};
+use crate::pipeline::citations::{
+    bind_and_verify_citations, normalize_urls_to_markers, SourceCatalog,
+};
 use crate::text::{estimate_tokens, format_source_cards, mmr_rank_texts, ResearchProfile};
 
 const SYNTHESIS_CONCURRENCY: usize = 3;
@@ -450,17 +452,24 @@ pub async fn synthesize_report(
         &format_source_cards(&input.evidence),
         ctx.profile,
     );
+    let final_tokens = estimate_tokens(&prompt);
+    ensure!(
+        final_tokens <= hard_max,
+        "final synthesis prompt ({final_tokens} tokens) exceeds hard limit ({hard_max})"
+    );
     let schema = review_synthesis_schema();
     let review: ReviewSynthesis = ctx
         .structured("ReviewSynthesis", prompt, schema, ModelTier::Strong)
         .await?;
 
     let catalog = SourceCatalog::new(&all_cards);
-    let mut body = render_report_body(&review, &catalog);
+    let (mut body, pre_removed_urls) =
+        normalize_urls_to_markers(&render_report_body(&review, &catalog), &catalog);
     if ctx.settings.synthesis_verify_citations {
         body = flag_unsupported_citations(ctx, body, &catalog).await;
     }
-    let report = bind_and_verify_citations(&body, &catalog);
+    let mut report = bind_and_verify_citations(&body, &catalog);
+    report.removed_urls.extend(pre_removed_urls);
     if !report.unknown_ids.is_empty() || !report.removed_urls.is_empty() {
         warn!(
             "removed citations that match no source: ids {:?}, urls {:?}",
@@ -571,6 +580,12 @@ async fn merge_group(
         ctx.settings,
     );
     let prompt = build(&format_source_cards(&evidence));
+    let merge_tokens = estimate_tokens(&prompt);
+    let merge_hard_max = ctx.settings.synthesis_merge_hard_max_tokens;
+    ensure!(
+        merge_tokens <= merge_hard_max,
+        "merge synthesis prompt ({merge_tokens} tokens) exceeds hard limit ({merge_hard_max})"
+    );
     let schema = lane_synthesis_schema();
     let mut synthesis: LaneSynthesis = ctx
         .structured("MergeSynthesis", prompt, schema, ModelTier::Fast)
@@ -696,5 +711,49 @@ mod tests {
             .filter_map(|c| c.source_id.as_deref())
             .collect();
         assert_eq!(ids, ["S1", "S3"]);
+    }
+
+    #[tokio::test]
+    async fn synthesize_report_rejects_fixed_summary_exceeding_hard_token_limit() {
+        use crate::llm::{LlmResponse, LlmRunner};
+        use crate::text::resolve_research_profile;
+
+        struct PanicLlm;
+        #[async_trait::async_trait]
+        impl LlmRunner for PanicLlm {
+            async fn run(&self, _req: LlmRequest) -> Result<LlmResponse> {
+                panic!("oversized prompt must fail before calling the LLM");
+            }
+        }
+
+        let env = HashMap::from([
+            ("SYNTHESIS_FINAL_TARGET_TOKENS".into(), "4000".into()),
+            ("SYNTHESIS_FINAL_HARD_MAX_TOKENS".into(), "4000".into()),
+        ]);
+        let settings = Settings::from_env_map(&env);
+        let profile = resolve_research_profile("q", None);
+        let huge_packet = LaneSummaryPacket {
+            lane_name: "Huge".into(),
+            lane_goal: "g".into(),
+            synthesis: LaneSynthesis {
+                summary: "Oversized summary sentence. ".repeat(1200),
+                claims: vec![],
+                conflicts: vec![],
+                sources: vec![],
+                gaps: vec![],
+            },
+            cards: vec![source_card("S1", "https://a.test/1", None, 90)],
+        };
+        let llm = PanicLlm;
+        let ctx = SynthesisCtx {
+            prompt: "q",
+            profile: &profile,
+            settings: &settings,
+            llm: &llm,
+            usage: None,
+            model_override: None,
+        };
+        let err = synthesize_report(ctx, vec![huge_packet]).await.unwrap_err();
+        assert!(err.to_string().contains("exceeds hard limit"), "{err}");
     }
 }

@@ -26,7 +26,8 @@ use crate::providers::media::hackernews::search_hn_pages;
 use crate::providers::media::reddit::{reddit_search_available, search_reddit_pages};
 use crate::providers::search::{SearchAttempt, SearchHit, SearchPage};
 use crate::retrieval::{
-    expand_queries, group_hits, rank_by_coverage, rank_unclaimed, CoveredHit, SentQuery,
+    canonical_url, expand_queries, group_hits, is_text_relevant, rank_by_coverage, rank_unclaimed,
+    CoveredHit, SentQuery,
 };
 use crate::storage::{find_url_artifact, slugify};
 use crate::text::{distill_source_for_query, shape_query, ResearchProfile};
@@ -55,8 +56,10 @@ struct Candidate {
     task: UrlTask,
     /// Canonical URLs and ids of the work.
     keys: Vec<String>,
+    /// Canonical URLs already attempted and failed for this work.
+    failed_urls: Vec<String>,
     alternates: VecDeque<SearchHit>,
-    purposes: Vec<QueryPurpose>,
+    purpose_queries: Vec<(QueryPurpose, String)>,
     round: usize,
     intent: String,
     reason: SelectionReason,
@@ -94,19 +97,23 @@ struct Stage {
 }
 
 impl Candidate {
-    /// Switch to the next URL of the same work, if there is one.
-    fn next_version(mut self) -> Option<Self> {
-        let hit = self.alternates.pop_front()?;
-        self.reason = SelectionReason::AlternateVersion;
-        self.task = UrlTask {
-            url: hit.url,
-            title: hit.title.or(self.task.title),
-            provider_markdown: hit.markdown,
-            provider_html: hit.html,
-            provider_snippet: hit.snippet,
-            ..self.task
+    /// Record the current URL as failed and switch to the next URL of the same work, if any.
+    fn advance_version(&mut self) -> bool {
+        if let Some(dead) = canonical_url(&self.task.url) {
+            self.failed_urls.push(dead);
+        }
+        let Some(hit) = self.alternates.pop_front() else {
+            return false;
         };
-        Some(self)
+        self.reason = SelectionReason::AlternateVersion;
+        let prev_title = self.task.title.take();
+        self.task.url = hit.url;
+        self.task.title = hit.title.or(prev_title);
+        self.task.published_date = hit.published_date;
+        self.task.provider_markdown = hit.markdown;
+        self.task.provider_html = hit.html;
+        self.task.provider_snippet = hit.snippet;
+        true
     }
 }
 
@@ -177,6 +184,8 @@ impl LaneRun<'_> {
             self.searches_left,
             self.job.refinement_rounds,
         );
+        let total_stages = stages.len();
+        let mut read_before = self.read.len();
         for (round, stage) in stages.into_iter().enumerate() {
             let slots = stage.pages_by_end.saturating_sub(self.read.len());
             if slots == 0 {
@@ -196,6 +205,11 @@ impl LaneRun<'_> {
             };
             let batch = self.search(&queries, slots, round).await.selected;
             self.read_pages(batch).await;
+            // If a stage yielded no new readable pages, stop rather than re-planning from stale evidence.
+            if self.read.len() == read_before && round + 1 < total_stages {
+                return StopReason::NoReadableEvidence;
+            }
+            read_before = self.read.len();
         }
         StopReason::RoundLimit
     }
@@ -342,6 +356,9 @@ impl LaneRun<'_> {
                 &self.job.lane.goal,
                 PASSAGE_CHARS_PER_PAGE,
             );
+            if passages.trim().is_empty() {
+                continue;
+            }
             let entry = format!(
                 "## {}\nURL: {}\nFound by: {}\n\n{passages}",
                 task.title.as_deref().unwrap_or("(untitled)"),
@@ -549,7 +566,11 @@ impl LaneRun<'_> {
 
     fn candidate(
         &self,
-        CoveredHit { ranked, purposes }: CoveredHit,
+        CoveredHit {
+            ranked,
+            purpose_queries,
+            ..
+        }: CoveredHit,
         round: usize,
         queries: &[SearchQuery],
         web_queries: &[String],
@@ -569,8 +590,9 @@ impl LaneRun<'_> {
             .clone();
         Candidate {
             keys: ranked.keys,
+            failed_urls: Vec::new(),
             alternates: ranked.alternates.into_iter().take(MAX_ALTERNATES).collect(),
-            purposes,
+            purpose_queries,
             round,
             intent,
             reason: SelectionReason::Ranked,
@@ -598,13 +620,21 @@ impl LaneRun<'_> {
             let usable = read_batch(self.ctx, &batch).await;
             let mut alternates = Vec::new();
             let mut lost = 0;
-            for (candidate, ok) in batch.into_iter().zip(usable) {
+            for (mut candidate, ok) in batch.into_iter().zip(usable) {
                 if ok {
-                    self.purposes_met.extend(&candidate.purposes);
+                    let read_text = self.confirmed_page_text(&candidate.task);
+                    for (purpose, query) in &candidate.purpose_queries {
+                        if is_text_relevant(&read_text, query) {
+                            self.purposes_met.insert(*purpose);
+                        }
+                    }
                     self.read.push(candidate.task);
-                } else if let Some(alternate) = candidate.next_version() {
-                    alternates.push(alternate);
+                } else if candidate.advance_version() {
+                    alternates.push(candidate);
                 } else {
+                    self.ctx
+                        .searches
+                        .release_failed_work(&candidate.keys, &candidate.failed_urls);
                     lost += 1;
                 }
             }
@@ -612,6 +642,17 @@ impl LaneRun<'_> {
             batch = alternates;
             batch.extend(self.take_backfill(lost));
         }
+    }
+
+    /// Combine the actually stored page text with its title and date for purpose confirmation.
+    fn confirmed_page_text(&self, task: &UrlTask) -> String {
+        const TEXT_CHARS: usize = 4000;
+        let stored = stored_text(task, &self.ctx.run_paths.markdown);
+        [&task.title, &task.published_date, &stored]
+            .into_iter()
+            .flatten()
+            .flat_map(|part| part.chars().take(TEXT_CHARS).chain([' ']))
+            .collect()
     }
 
     fn take_backfill(&mut self, wanted: usize) -> Vec<Candidate> {
@@ -668,6 +709,11 @@ async fn read_batch(ctx: &RunCtx<'_>, batch: &[Candidate]) -> Vec<bool> {
             let task = &candidate.task;
             let result = read_page(ctx, task).await;
             let page = result.page.as_ref();
+            let purposes: Vec<QueryPurpose> = candidate
+                .purpose_queries
+                .iter()
+                .map(|(purpose, _)| *purpose)
+                .collect();
             ctx.telemetry.record(&TelemetryEvent::PageRead {
                 lane: &task.lane_name,
                 round: candidate.round,
@@ -677,7 +723,7 @@ async fn read_batch(ctx: &RunCtx<'_>, batch: &[Candidate]) -> Vec<bool> {
                 url: &task.url,
                 candidate_ranks: task.discoveries.iter().map(|d| d.rank).collect(),
                 selection_reason: candidate.reason,
-                purposes: &candidate.purposes,
+                purposes: &purposes,
                 reader: page.map(|p| p.reader),
                 extraction: page.and_then(|p| p.extraction),
                 usable_evidence: page.is_some(),

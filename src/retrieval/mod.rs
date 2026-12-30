@@ -7,7 +7,7 @@ use url::Url;
 mod coverage;
 mod work;
 
-pub use coverage::{rank_by_coverage, CoveredHit, SentQuery};
+pub use coverage::{is_text_relevant, rank_by_coverage, CoveredHit, SentQuery};
 pub use work::published_id;
 
 /// Admit the original question and distinct planner/refiner suggestions in priority order.
@@ -97,6 +97,7 @@ pub fn canonical_url(url: &str) -> Option<String> {
 #[derive(Default)]
 struct WorkGroups {
     parent: Vec<usize>,
+    published: Vec<Option<String>>,
     by_key: HashMap<String, usize>,
 }
 
@@ -111,17 +112,33 @@ impl WorkGroups {
     fn add(&mut self, keys: &[String]) -> usize {
         let mut group = self.parent.len();
         self.parent.push(group);
+        let own_pub = keys.iter().find(|k| work::is_published_key(k)).cloned();
+        self.published.push(own_pub);
         for key in keys {
             if let Some(&known) = self.by_key.get(key) {
                 let known = self.root(known);
-                let joined = group.min(known);
-                self.parent[group.max(known)] = joined;
+                let g_root = self.root(group);
+                // Distinct published identifiers (e.g. different DOIs) must never merge via a
+                // shared title key. Explicit arXiv-DOI equivalence already normalizes to `arxiv:`.
+                let conflict = match (&self.published[g_root], &self.published[known]) {
+                    (Some(a), Some(b)) => a != b,
+                    _ => false,
+                };
+                if conflict {
+                    continue;
+                }
+                let joined = g_root.min(known);
+                let other = g_root.max(known);
+                self.parent[other] = joined;
+                if self.published[joined].is_none() {
+                    self.published[joined] = self.published[other].clone();
+                }
                 group = joined;
             } else {
                 self.by_key.insert(key.clone(), group);
             }
         }
-        group
+        self.root(group)
     }
 }
 
@@ -414,6 +431,7 @@ mod tests {
             url: url.into(),
             title: Some(title.into()),
             author: Some(author.into()),
+            published_date: Some("2024-03-01".into()),
             ..Default::default()
         };
         let title = "Staged retrieval improves multi hop answers";
@@ -454,5 +472,46 @@ mod tests {
         // Reading any version takes the work.
         let seen = HashSet::from(["arxiv:2403.01234".to_string()]);
         assert_eq!(reconcile(&pages, &seen, 10).len(), 1);
+    }
+
+    #[test]
+    fn distinct_dois_with_shared_title_never_merge_while_arxiv_doi_still_matches() {
+        let shared = "Five ways to grow tomatoes indoors";
+        let mut p = page("q", &[]);
+        p.hits = vec![
+            SearchHit {
+                url: "https://doi.org/10.1000/first".into(),
+                title: Some(shared.into()),
+                author: Some("Ada Smith".into()),
+                published_date: Some("2026-03-01".into()),
+                ..Default::default()
+            },
+            SearchHit {
+                url: "https://doi.org/10.1000/second".into(),
+                title: Some(shared.into()),
+                author: Some("Smith, Ada".into()),
+                published_date: Some("2026-03-05".into()),
+                ..Default::default()
+            },
+            SearchHit {
+                url: "https://arxiv.org/abs/2403.01234".into(),
+                ..Default::default()
+            },
+            SearchHit {
+                url: "https://doi.org/10.48550/arXiv.2403.01234".into(),
+                ..Default::default()
+            },
+        ];
+        let ranked = reconcile(&[p], &HashSet::new(), 10);
+        assert_eq!(ranked.len(), 3);
+        let ids: HashSet<_> = ranked.iter().filter_map(|r| r.work_id.as_deref()).collect();
+        assert_eq!(
+            ids,
+            HashSet::from([
+                "doi:10.1000/first",
+                "doi:10.1000/second",
+                "arxiv:2403.01234"
+            ])
+        );
     }
 }

@@ -38,6 +38,8 @@ pub struct SearchUsageSnapshot {
     pub credit_total: Option<f64>,
     pub cost_total_usd: Option<f64>,
     pub cost_estimated: bool,
+    #[serde(default)]
+    pub unknown_cost_requests: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -76,6 +78,7 @@ struct SearchTotals {
     cost_total_usd: f64,
     has_cost: bool,
     any_estimated: bool,
+    unknown_cost_requests: usize,
 }
 
 impl SearchTotals {
@@ -93,6 +96,8 @@ impl SearchTotals {
             self.cost_total_usd += cost;
             self.has_cost = true;
             self.any_estimated |= usage.reported_usd.is_none();
+        } else if usage.reported_credits.is_none() && usage.estimated_credits.is_none() {
+            self.unknown_cost_requests += 1;
         }
     }
 
@@ -105,6 +110,7 @@ impl SearchTotals {
             credit_total: self.has_credit.then_some(self.credit_total),
             cost_total_usd: self.has_cost.then_some(self.cost_total_usd),
             cost_estimated: self.any_estimated,
+            unknown_cost_requests: self.unknown_cost_requests,
         }
     }
 }
@@ -154,7 +160,11 @@ impl UsageTracker {
     }
 
     pub fn add_search(&self, page: &SearchPage) {
-        let provider = page.provider.trim().to_ascii_lowercase();
+        self.add_search_usage(&page.provider, &page.usage);
+    }
+
+    pub fn add_search_usage(&self, provider: &str, usage: &SearchUsage) {
+        let provider = provider.trim().to_ascii_lowercase();
         if provider.is_empty() {
             return;
         }
@@ -163,7 +173,7 @@ impl UsageTracker {
             .search
             .entry(provider.clone())
             .or_default()
-            .add(&provider, &page.usage);
+            .add(&provider, usage);
     }
 
     pub fn add_content_fetch(&self, provider: &str, usage: &SearchUsage) {

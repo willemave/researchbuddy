@@ -162,6 +162,8 @@ pub struct XSource {
 
 pub struct XResults {
     pub attempts: Vec<SearchAttempt>,
+    /// Usage records for failed search attempts (0 USD for 403/404 refusals, unknown for lost responses).
+    pub failed_search_usages: Vec<SearchUsage>,
     pub author_lookup: Option<SearchUsage>,
     pub sources: Vec<XSource>,
 }
@@ -238,7 +240,12 @@ impl XClient {
         })
     }
 
-    async fn search(&self, query: &str, max: usize, archive: bool) -> Result<Vec<Post>, XError> {
+    async fn search(
+        &self,
+        query: &str,
+        max: usize,
+        archive: bool,
+    ) -> Result<(Vec<Post>, usize), XError> {
         let max_results = max.to_string();
         // No `expansions=author_id`: X bills every author it returns. Authors of the posts that
         // are kept are looked up once at the end.
@@ -254,14 +261,16 @@ impl XClient {
         }
         let body = self.get(&format!("/tweets/search/{path}"), &params).await?;
         let items = body["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        Ok(items
+        let raw_count = items.len();
+        let posts = items
             .iter()
             .enumerate()
             .filter_map(|(rank, item)| Post::parse(item, query, rank))
-            .collect())
+            .collect();
+        Ok((posts, raw_count))
     }
 
-    async fn authors(&self, ids: &[&str]) -> Result<HashMap<String, Author>, XError> {
+    async fn authors(&self, ids: &[&str]) -> Result<(HashMap<String, Author>, usize), XError> {
         let params = [
             ("ids", &*ids.join(",")),
             (
@@ -271,7 +280,8 @@ impl XClient {
         ];
         let body = self.get("/users", &params).await?;
         let items = body["data"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        Ok(items
+        let raw_count = items.len();
+        let authors = items
             .iter()
             .filter_map(|item| {
                 let string = |field: &str| item[field].as_str().unwrap_or_default().to_string();
@@ -289,7 +299,8 @@ impl XClient {
                 };
                 Some((item["id"].as_str()?.to_string(), author))
             })
-            .collect())
+            .collect();
+        Ok((authors, raw_count))
     }
 
     /// Search, keep the best posts, read the busiest threads, then look up the kept authors.
@@ -304,6 +315,7 @@ impl XClient {
             last_archive_search: None,
             stopped: false,
             attempts: Vec::new(),
+            failed_search_usages: Vec::new(),
         };
         let mut posts = Vec::new();
         for planned in queries.iter().take(plan.queries) {
@@ -348,15 +360,19 @@ impl XClient {
         // Tried even after a rate limit, which X counts separately for searches and lookups.
         if !ids.is_empty() && lane.left.take_users(ids.len()) {
             match self.authors(&ids).await {
-                Ok(found) => {
-                    author_lookup = Some(billed(ids.len(), found.len(), USD_PER_USER));
+                Ok((found, raw_count)) => {
+                    author_lookup = Some(billed(ids.len(), raw_count, USD_PER_USER));
                     authors = found;
                 }
-                Err(err) => info!("X author lookup failed: {}", err.message),
+                Err(err) => {
+                    info!("X author lookup failed: {}", err.message);
+                    author_lookup = Some(failed_usage(ids.len(), &err));
+                }
             }
         }
         XResults {
             attempts: lane.attempts,
+            failed_search_usages: lane.failed_search_usages,
             author_lookup,
             sources: kept
                 .iter()
@@ -379,6 +395,7 @@ struct Lane<'a> {
     last_archive_search: Option<Instant>,
     stopped: bool,
     attempts: Vec<SearchAttempt>,
+    failed_search_usages: Vec<SearchUsage>,
 }
 
 impl Lane<'_> {
@@ -386,44 +403,68 @@ impl Lane<'_> {
         if self.stopped || !self.left.take_posts(max) {
             return Vec::new();
         }
-        let started = Instant::now();
-        let result = if archive && !self.archive_refused {
+        if archive && !self.archive_refused {
             if let Some(last) = self.last_archive_search {
                 tokio::time::sleep(ARCHIVE_INTERVAL.saturating_sub(last.elapsed())).await;
             }
             self.last_archive_search = Some(Instant::now());
+            let started = Instant::now();
             let archive_res = self.client.search(query, max, true).await;
-            // Not every X plan includes the archive.
+            let latency_ms = started.elapsed().as_millis() as u64;
             if archive_res.as_ref().is_err_and(XError::is_refusal) {
                 self.archive_refused = true;
-                self.client.search(query, max, false).await
+                // Record the archive refusal separately before falling back to recent search.
+                self.record_outcome(query, max, archive_res, latency_ms);
             } else {
-                archive_res
+                return self.record_outcome(query, max, archive_res, latency_ms);
             }
-        } else {
-            self.client.search(query, max, false).await
-        };
+        }
+        let started = Instant::now();
+        let result = self.client.search(query, max, false).await;
         let latency_ms = started.elapsed().as_millis() as u64;
-        self.stopped = result.as_ref().is_err_and(XError::is_final);
-        let (posts, result) = match result {
-            Ok(posts) => {
+        self.record_outcome(query, max, result, latency_ms)
+    }
+
+    fn record_outcome(
+        &mut self,
+        query: &str,
+        max: usize,
+        result: Result<(Vec<Post>, usize), XError>,
+        latency_ms: u64,
+    ) -> Vec<Post> {
+        self.stopped = result.as_ref().is_err_and(XError::is_final) && !self.archive_refused;
+        let (posts, attempt_result) = match result {
+            Ok((posts, raw_count)) => {
                 let page = SearchPage {
                     provider: "x".into(),
                     query: query.to_string(),
                     hits: Vec::new(),
-                    usage: billed(max, posts.len(), USD_PER_POST),
+                    usage: billed(max, raw_count, USD_PER_POST),
                 };
                 (posts, Ok(page))
             }
-            Err(err) => (Vec::new(), Err(anyhow!("{}", err.message))),
+            Err(err) => {
+                self.failed_search_usages.push(failed_usage(max, &err));
+                (Vec::new(), Err(anyhow!("{}", err.message)))
+            }
         };
         self.attempts.push(SearchAttempt {
             provider: "x",
             query: query.to_string(),
-            result,
+            result: attempt_result,
             latency_ms,
         });
         posts
+    }
+}
+
+fn failed_usage(requested: usize, err: &XError) -> SearchUsage {
+    SearchUsage {
+        requested_results: requested,
+        returned_results: 0,
+        // Refusals returned nothing; lost/5xx responses may still have been billed.
+        estimated_usd: err.is_refusal().then_some(0.0),
+        ..Default::default()
     }
 }
 

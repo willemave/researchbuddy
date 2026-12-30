@@ -195,12 +195,14 @@ fn ask_optional_secret(question: &str, what: &str) -> Result<Option<String>> {
             .status();
         status.is_ok_and(|s| s.success())
     };
-    let hidden = set_echo("-echo");
+    // Fail closed if terminal echo cannot be disabled so secrets are never printed on screen.
+    ensure!(
+        set_echo("-echo"),
+        "could not hide terminal input for {what}; pass it via CLI flags or edit ~/.researchbuddy/.env directly"
+    );
     let answer = ask(question);
-    if hidden {
-        set_echo("echo");
-        println!();
-    }
+    let _ = set_echo("echo");
+    println!();
     match answer?.as_str() {
         "" => Ok(None),
         secret => checked_secret(secret, what).map(Some),
@@ -219,13 +221,24 @@ fn checked_secret(raw: &str, what: &str) -> Result<String> {
     Ok(secret.to_string())
 }
 
-/// Set `values` and keep every other line as it is. The file is replaced in one step and only
-/// the owner can read it.
+/// Set `values` and keep every other line as it is. Serialized with a lock file, replaced in one
+/// step, and readable only by the owner.
 fn update_env_file(path: &Path, values: &[(&str, &str)]) -> Result<()> {
-    // Write through a symlink instead of replacing it.
+    // Write through a valid symlink instead of replacing it; a dangling symlink is replaced.
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let dir = path.parent().context("the settings file has no folder")?;
     fs::create_dir_all(dir).with_context(|| format!("could not create {}", dir.display()))?;
+    let lock_path = dir.join(".env.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("could not open lock file {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("could not lock {}", lock_path.display()))?;
+
     let current = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -310,6 +323,45 @@ mod tests {
         assert_eq!(
             process_env_override(&env, "X_BEARER_TOKEN", "other_tok"),
             None
+        );
+        // API secrets are case-sensitive.
+        let key_env = HashMap::from([("EXA_API_KEY".into(), "AbC".into())]);
+        assert_eq!(
+            process_env_override(&key_env, "EXA_API_KEY", "abc").as_deref(),
+            Some("EXA_API_KEY")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn updating_env_follows_valid_symlink_and_replaces_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+
+        let target = dir.path().join("real.env");
+        fs::write(&target, "KEEP=1\n").unwrap();
+        let valid_link = dir.path().join("valid.env");
+        symlink(&target, &valid_link).unwrap();
+        update_env_file(&valid_link, &[("SEARCH_PROVIDER", "exa")]).unwrap();
+        assert!(fs::symlink_metadata(&valid_link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "KEEP=1\nSEARCH_PROVIDER=exa\n"
+        );
+
+        let dangling = dir.path().join("dangling.env");
+        symlink(dir.path().join("missing.env"), &dangling).unwrap();
+        update_env_file(&dangling, &[("SEARCH_PROVIDER", "tavily")]).unwrap();
+        assert!(!fs::symlink_metadata(&dangling)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_to_string(&dangling).unwrap(),
+            "SEARCH_PROVIDER=tavily\n"
         );
     }
 }

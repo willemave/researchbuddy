@@ -14,9 +14,14 @@ use crate::providers::challenge::html_challenge;
 
 const MAX_STATIC_HTML_BYTES: usize = 8 * 1024 * 1024;
 
-/// Final address and HTTP status of the page. Status 0 means Chrome did not report one.
-const NAVIGATION_RESULT_JS: &str = "[location.href, \
-     performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0]";
+/// Atomic snapshot of final URL, HTTP status (0 when unknown), and full HTML in one JS evaluation,
+/// so a mid-flight redirect cannot pair a stale status or URL with a later document's HTML.
+const PAGE_SNAPSHOT_JS: &str = "(() => { \
+    const status = performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0; \
+    const doctype = document.doctype ? `<!DOCTYPE ${document.doctype.name}>` : ''; \
+    const html = document.documentElement ? doctype + document.documentElement.outerHTML : ''; \
+    return [location.href, status, html]; \
+})()";
 
 const HEADFUL_RETRY_MARKERS: &[&str] = &[
     "access denied",
@@ -195,23 +200,19 @@ impl BrowserFetcher for LazyChromiumFetcher {
             )
             .await;
             tokio::time::sleep(Duration::from_millis(750)).await;
-            let (final_url, status) = tokio::time::timeout(timeout, async {
-                page.evaluate(NAVIGATION_RESULT_JS)
+            let (final_url, status, html) = tokio::time::timeout(timeout, async {
+                page.evaluate(PAGE_SNAPSHOT_JS)
                     .await?
-                    .into_value::<(String, u16)>()
+                    .into_value::<(String, u16, String)>()
                     .map_err(anyhow::Error::from)
             })
             .await
-            .with_context(|| format!("browser status read timed out for {url}"))?
-            .with_context(|| format!("failed to read browser status for {url}"))?;
+            .with_context(|| format!("browser snapshot read timed out for {url}"))?
+            .with_context(|| format!("failed to read browser snapshot for {url}"))?;
             // Chrome shows its own page, such as chrome-error://, when a load fails.
             if !final_url.starts_with("http") {
                 bail!("browser could not load {url}");
             }
-            let html = tokio::time::timeout(timeout, page.content())
-                .await
-                .with_context(|| format!("browser HTML read timed out for {url}"))?
-                .with_context(|| format!("failed to read browser HTML for {url}"))?;
             Ok(FetchedHtml {
                 html,
                 status_code: (status > 0).then_some(status),

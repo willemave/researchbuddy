@@ -63,8 +63,8 @@ pub(super) fn work_keys(hit: &SearchHit) -> Vec<String> {
         .collect()
 }
 
-/// Needs the author too, because unrelated pages share titles. The month keeps the issues of a
-/// column that reuses its title apart.
+/// Needs the author (with given name/initial) and publication month (`YYYY-MM`), so unrelated
+/// pages or authors sharing a surname never collapse into one work.
 fn title_author_key(hit: &SearchHit) -> Option<String> {
     let words = |text: &str| -> Vec<String> {
         text.to_lowercase()
@@ -74,18 +74,47 @@ fn title_author_key(hit: &SearchHit) -> Option<String> {
             .collect()
     };
     let title = words(hit.title.as_deref()?);
-    let first_author = hit.author.as_deref()?.split([',', ';', '&']).next()?;
-    let author = words(first_author);
-    if title.len() < MIN_TITLE_WORDS || author.is_empty() {
+    let month = hit.published_date.as_deref().and_then(valid_year_month)?;
+    let first_segment = hit.author.as_deref()?.split([';', '&']).next()?;
+    let mut author = if let Some((left, right)) = first_segment.split_once(',') {
+        let left_words = words(left);
+        let right_words = words(right);
+        if left_words.len() == 1 && !right_words.is_empty() {
+            // `Last, First` format (e.g. `Smith, Ada`).
+            vec![left_words[0].clone(), right_words[0].clone()]
+        } else {
+            // Comma-separated author list (e.g. `Ada Roe, Sam Poe`).
+            left_words
+        }
+    } else {
+        words(first_segment)
+    };
+    if title.len() < MIN_TITLE_WORDS || author.len() < 2 {
         return None;
     }
-    let month = hit.published_date.as_deref().and_then(|d| d.get(..7));
+    author.sort_unstable();
     Some(format!(
-        "{TITLE}{}|{}|{}",
+        "{TITLE}{}|{}|{month}",
         title.join("-"),
-        author.join("-"),
-        month.unwrap_or_default()
+        author.join("-")
     ))
+}
+
+fn valid_year_month(raw: &str) -> Option<&str> {
+    let ym = raw.trim().get(..7)?;
+    let b = ym.as_bytes();
+    let is_digits = b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit);
+    if !is_digits {
+        return None;
+    }
+    let month: u8 = ym[5..7].parse().ok()?;
+    (1..=12).contains(&month).then_some(ym)
+}
+
+pub(super) fn is_published_key(key: &str) -> bool {
+    key.starts_with(ARXIV) || key.starts_with(DOI)
 }
 
 /// Label for a group of results. A title match names a work only when it joined several URLs.
@@ -165,5 +194,23 @@ mod tests {
         ] {
             assert_eq!(published_id(url), None, "{url}");
         }
+    }
+
+    #[test]
+    fn title_author_key_requires_month_and_keeps_same_surname_authors_apart() {
+        let hit = |author: &str, date: Option<&str>| SearchHit {
+            url: "https://example.test/p".into(),
+            title: Some("Five ways to grow tomatoes indoors".into()),
+            author: Some(author.into()),
+            published_date: date.map(str::to_owned),
+            ..Default::default()
+        };
+        assert_eq!(title_author_key(&hit("Smith, Ada", None)), None);
+        assert_eq!(title_author_key(&hit("Smith", Some("2026-03-01"))), None);
+        let ada_last_first = title_author_key(&hit("Smith, Ada", Some("2026-03-01"))).unwrap();
+        let ada_first_last = title_author_key(&hit("Ada Smith", Some("2026-03-19"))).unwrap();
+        let bob = title_author_key(&hit("Smith, Bob", Some("2026-03-01"))).unwrap();
+        assert_eq!(ada_last_first, ada_first_last);
+        assert_ne!(ada_last_first, bob);
     }
 }

@@ -52,6 +52,7 @@ impl<'a> XLane<'a> {
             return None;
         }
         let results = self.client.collect(self.plan, queries).await;
+        let mut failed_usages = results.failed_search_usages.iter();
         for attempt in &results.attempts {
             let (outcome, found, error) = match &attempt.result {
                 Ok(page) => {
@@ -62,6 +63,9 @@ impl<'a> XLane<'a> {
                     }
                 }
                 Err(err) => {
+                    if let Some(usage) = failed_usages.next() {
+                        ctx.usage.add_search_usage(attempt.provider, usage);
+                    }
                     warn!("X search failed: {err:#}");
                     (SearchOutcome::Failed, 0, Some(format!("{err:#}")))
                 }

@@ -85,6 +85,23 @@ pub(crate) fn without_markers(text: &str) -> String {
     marker_group_re().replace_all(text, "").into_owned()
 }
 
+/// Byte end of a leading citation marker group at the start of `text`, if present.
+pub(crate) fn leading_markers_prefix(text: &str) -> Option<usize> {
+    let found = marker_group_re().find(text)?;
+    (found.start() == 0).then_some(found.end())
+}
+
+/// Normalize catalog URLs into `[S#]` markers and remove non-catalog URLs once, before optional
+/// verification and final binding.
+pub(crate) fn normalize_urls_to_markers(
+    body: &str,
+    catalog: &SourceCatalog<'_>,
+) -> (String, BTreeSet<String>) {
+    let mut removed = BTreeSet::new();
+    let normalized = urls_to_markers(body, catalog, &mut removed);
+    (normalized, removed)
+}
+
 /// Link every known `[S#]` in `body`, drop unknown ids and URLs outside the catalog, and
 /// append the matching source list.
 pub fn bind_and_verify_citations(body: &str, catalog: &SourceCatalog<'_>) -> BoundReport {

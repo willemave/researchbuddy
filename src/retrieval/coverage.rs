@@ -19,6 +19,8 @@ pub struct CoveredHit {
     pub ranked: RankedHit,
     /// Specific purposes this result is relevant to. `General` is never listed.
     pub purposes: Vec<QueryPurpose>,
+    /// Purpose-query pairs so the lane can re-verify relevance against the text actually read.
+    pub(crate) purpose_queries: Vec<(QueryPurpose, String)>,
 }
 
 /// Reorder results greedily. A purpose counts as met once a chosen result serves it.
@@ -30,9 +32,14 @@ pub fn rank_by_coverage(
     let mut met = met.clone();
     let mut remaining: Vec<CoveredHit> = ranked
         .into_iter()
-        .map(|ranked| CoveredHit {
-            purposes: purposes_served(&ranked, queries),
-            ranked,
+        .map(|ranked| {
+            let purpose_queries = purposes_served(&ranked, queries);
+            let purposes = purpose_queries.iter().map(|(p, _)| *p).collect();
+            CoveredHit {
+                purposes,
+                purpose_queries,
+                ranked,
+            }
         })
         .collect();
     let mut ordered = Vec::with_capacity(remaining.len());
@@ -62,8 +69,8 @@ pub fn rank_by_coverage(
     ordered
 }
 
-fn purposes_served(hit: &RankedHit, queries: &[SentQuery<'_>]) -> Vec<QueryPurpose> {
-    let mut purposes = Vec::new();
+fn purposes_served(hit: &RankedHit, queries: &[SentQuery<'_>]) -> Vec<(QueryPurpose, String)> {
+    let mut purposes: Vec<(QueryPurpose, String)> = Vec::new();
     for query in queries {
         let purpose = query.planned.purpose;
         let found = hit
@@ -71,11 +78,11 @@ fn purposes_served(hit: &RankedHit, queries: &[SentQuery<'_>]) -> Vec<QueryPurpo
             .iter()
             .any(|d| d.query == query.sent || d.query == query.planned.query.trim());
         if purpose != QueryPurpose::General
-            && !purposes.contains(&purpose)
+            && !purposes.iter().any(|(p, _)| *p == purpose)
             && found
             && is_relevant(hit, &query.planned.query)
         {
-            purposes.push(purpose);
+            purposes.push((purpose, query.planned.query.clone()));
         }
     }
     purposes
@@ -90,17 +97,36 @@ fn is_relevant(hit: &RankedHit, query: &str) -> bool {
         .flatten()
         .flat_map(|part| part.chars().take(TEXT_CHARS).chain([' ']))
         .collect();
-    let found = terms(&text);
-    let (exact, words): (Vec<_>, Vec<_>) = terms(query)
-        .into_iter()
-        .filter(|t| t.len() > 3 || t.contains(|c: char| c.is_ascii_digit()))
-        .partition(|t| t.contains(|c: char| c.is_ascii_digit()));
-    let shared = words.iter().filter(|w| found.contains(*w)).count();
-    exact.iter().all(|t| found.contains(t)) && shared * 3 >= words.len()
+    is_text_relevant(&text, query)
 }
 
-/// Lowercase words with plurals cut. Hyphens are closed up (`WH-1000XM5` is `wh1000xm5`), except
-/// between digits, so dates and ranges keep their years.
+/// Whether `text` provides positive evidence for `query` (all model/year tokens and enough terms).
+pub fn is_text_relevant(text: &str, query: &str) -> bool {
+    let found = terms(text);
+    let all_query_terms = terms(query);
+    let (exact, mut words): (Vec<_>, Vec<_>) = all_query_terms
+        .iter()
+        .filter(|t| t.len() > 3 || t.contains(|c: char| c.is_ascii_digit()))
+        .cloned()
+        .partition(|t| t.contains(|c: char| c.is_ascii_digit()));
+    // Short all-acronym queries (e.g. "AI GPU") still require matching their terms.
+    if exact.is_empty() && words.is_empty() {
+        words = all_query_terms
+            .into_iter()
+            .filter(|t| t.len() >= 2)
+            .collect();
+    }
+    if exact.is_empty() && words.is_empty() {
+        return false;
+    }
+    let shared = words.iter().filter(|w| found.contains(*w)).count();
+    exact.iter().all(|t| found.contains(t))
+        && (words.is_empty() || (shared >= 1 && shared * 3 >= words.len()))
+}
+
+/// Lowercase words with regular plurals cut. Hyphens are closed up (`WH-1000XM5` is `wh1000xm5`),
+/// except between digits, so dates and ranges keep their years. Alphanumeric model codes keep
+/// trailing `s` (e.g. `A7S` stays `a7s`, distinct from `a7`).
 fn terms(text: &str) -> HashSet<String> {
     let mut joined = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -116,7 +142,18 @@ fn terms(text: &str) -> HashSet<String> {
     joined
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .map(|w| w.strip_suffix('s').unwrap_or(w).to_string())
+        .map(|w| {
+            let keep_suffix = w.contains(|c: char| c.is_ascii_digit())
+                || w.len() <= 3
+                || w.ends_with("ss")
+                || w.ends_with("us")
+                || w.ends_with("is");
+            if keep_suffix {
+                w.to_string()
+            } else {
+                w.strip_suffix('s').unwrap_or(w).to_string()
+            }
+        })
         .collect()
 }
 
@@ -197,5 +234,20 @@ mod tests {
                 "https://new.test/"
             ]
         );
+    }
+
+    #[test]
+    fn short_acronym_queries_and_model_suffixes_require_exact_positive_evidence() {
+        assert!(!is_text_relevant("Garden tomato care guide", "AI GPU"));
+        assert!(is_text_relevant("Benchmarking AI GPU memory", "AI GPU"));
+        assert!(!is_text_relevant(
+            "Sony A7 full-frame review",
+            "Sony A7S review"
+        ));
+        assert!(is_text_relevant(
+            "Sony A7S low-light review",
+            "Sony A7S review"
+        ));
+        assert!(!is_text_relevant("Anything here", "a b"));
     }
 }

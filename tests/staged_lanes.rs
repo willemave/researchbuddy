@@ -176,3 +176,61 @@ async fn a_dependent_lane_stops_when_its_goal_is_answered() {
     assert_eq!(done["usable_evidence"], 4);
     assert_eq!(events.iter().filter(|e| e["event"] == "search").count(), 2);
 }
+
+#[tokio::test]
+async fn a_dependent_lane_stops_when_a_middle_stage_yields_no_new_pages() {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = offline_settings(tmp.path(), &[]);
+    let exa = MockServer::start().await;
+    Mock::given(path("/search"))
+        .respond_with(|request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            let query = body["query"].as_str().unwrap();
+            if query.contains("Zephyr") {
+                return ResponseTemplate::new(200).set_body_json(json!({ "results": [] }));
+            }
+            let slug = query.replace(|c: char| !c.is_alphanumeric(), "-");
+            let results: Vec<Value> = (0..4)
+                .map(|i| {
+                    let text = format!("Page {i} on {slug} reports a pump failure. ").repeat(40);
+                    json!({"url": format!("https://{slug}-{i}.test/"), "title": "T", "text": text})
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_json(json!({ "results": results }))
+        })
+        .mount(&exa)
+        .await;
+    let llm = Arc::new(StagedLane {
+        refinements: Mutex::new(vec![
+            refinement("continue", &["Zephyr pump failure"]),
+            refinement("continue", &["Should never run"]),
+        ]),
+        refiner_prompts: Mutex::default(),
+    });
+    let deps = offline_deps(&settings, llm.clone(), &exa);
+    let request = ReviewRunRequest {
+        prompt: "quiet dishwasher".into(),
+        max_urls: 10,
+        max_agents: 1,
+        headful: false,
+        navigation_timeout_ms: 5000,
+        output_dir: settings.storage_path.clone(),
+        research_mode: Some(ResearchMode::General),
+        x_lane: None,
+        planner_model: None,
+        sub_agent_model: None,
+        run_dir_name: Some("run".into()),
+    };
+    run_review(&request, &deps, None, true).await.unwrap();
+
+    let log = settings.storage_path.join("run/retrieval_telemetry.jsonl");
+    let events: Vec<Value> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let done = events.iter().find(|e| e["event"] == "lane_done").unwrap();
+    assert_eq!(done["stop_reason"], "no_readable_evidence");
+    // Only the first refinement ran; stage 3 was skipped instead of re-planning from stale stage-1 pages.
+    assert_eq!(llm.refiner_prompts.lock().unwrap().len(), 1);
+}

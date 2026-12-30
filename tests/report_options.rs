@@ -27,9 +27,15 @@ impl LlmRunner for ReportLlm {
         let message = if prompt.contains("Design research lanes") {
             json!({"lanes": [{
                 "name": "Noise", "goal": "Measure noise", "url_budget": 1,
-                "seed_queries": [{"query": "dishwasher noise", "rationale": "r"}]
+                "execution_mode": "parallel",
+                "seed_queries": [{"query": "dishwasher noise", "rationale": "r", "purpose": "general"}]
             }]})
         } else if prompt.contains("check citations") {
+            // Confirm exact numbered statements were passed, including normalized catalog URLs.
+            assert!(
+                prompt.contains("1. Quiet at 42 dB. [S1]\n2. It never breaks. [S1]"),
+                "unexpected citation check statements:\n{prompt}"
+            );
             json!({"unsupported": [2]})
         } else if prompt.contains("last searches of a research run") {
             json!({"queries": [{"query": "dishwasher warranty", "rationale": "open gap"}]})
@@ -48,7 +54,7 @@ impl LlmRunner for ReportLlm {
                 ""
             };
             json!({
-                "executive_summary": "Quiet at 42 dB [S1]. It never breaks [S1].",
+                "executive_summary": "Quiet at 42 dB. [S1] It never breaks. https://a.test/noise",
                 "sections": [{"heading": "Detail", "body_markdown": format!("Text.{gap_page}"), "source_ids": []}],
                 "conflicts_and_caveats": [], "recommendation": "Buy it.", "gaps": []
             })

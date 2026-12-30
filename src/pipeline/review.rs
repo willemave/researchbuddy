@@ -174,6 +174,7 @@ pub async fn run_review(
         }
         Err(err) => {
             warn!("Run failed: {err:#}");
+            log_usage_snapshot(&usage_tracker.snapshot());
             let _ = deps
                 .storage
                 .update_run_status(&resolved_run_id, RunStatus::Failed);
@@ -712,8 +713,15 @@ fn log_usage_snapshot(snapshot: &UsageSnapshot) {
     if let Some(posts) = snapshot.search_usage_by_provider.get("x") {
         let authors = snapshot.content_usage_by_provider.get("x");
         let cost = |usage: &SearchUsageSnapshot| usage.cost_total_usd.unwrap_or(0.0);
+        let unknown =
+            posts.unknown_cost_requests + authors.map_or(0, |usage| usage.unknown_cost_requests);
+        let unknown_note = if unknown > 0 {
+            format!(" (+ {unknown} lost request(s) with unknown billing)")
+        } else {
+            String::new()
+        };
         info!(
-            "X spend (estimated, part of the total): ${:.3} for {} posts and {} authors",
+            "X spend (estimated, part of the total): ${:.3} for {} posts and {} authors{unknown_note}",
             cost(posts) + authors.map_or(0.0, cost),
             posts.returned_results,
             authors.map_or(0, |usage| usage.returned_results)

@@ -34,7 +34,11 @@ pub fn load_followup_memory(
     if memory_file.exists() {
         let raw = fs::read_to_string(&memory_file)?;
         match serde_json::from_str::<FollowupMemory>(&raw) {
-            Ok(memory) => return Ok(memory),
+            Ok(memory) if memory.run_id == run_id => return Ok(memory),
+            Ok(memory) => warn!(
+                "rebuilding follow-up memory: file run_id {} does not match requested {}",
+                memory.run_id, run_id
+            ),
             Err(err) => warn!("rebuilding unreadable follow-up memory: {err}"),
         }
     }
@@ -266,5 +270,77 @@ fn split_source_query(raw: &str) -> (&str, Option<&str>) {
         ("Stored Evidence", None)
     } else {
         ("Stored Evidence", Some(raw.trim()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{RunRecord, RunStatus};
+    use chrono::Utc;
+
+    #[test]
+    fn mismatched_memory_run_id_rebuilds_from_requested_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("researchbuddy.db");
+        let run_dir = dir.path().join("run-b");
+        let md_dir = run_dir.join("markdown");
+        fs::create_dir_all(&md_dir).unwrap();
+        let md_path = md_dir.join("page.md");
+        fs::write(&md_path, "Run B measured 39 dB on silent cycle.").unwrap();
+
+        let storage = Storage::new(db_path);
+        storage.init_db().unwrap();
+        storage
+            .create_run(&RunRecord {
+                run_id: "run-b".into(),
+                prompt: "quiet dishwasher".into(),
+                created_at: Utc::now(),
+                status: RunStatus::Completed,
+                max_urls: 5,
+                max_agents: 1,
+                headful: false,
+                output_dir: run_dir.clone(),
+            })
+            .unwrap();
+        storage
+            .insert_urls(&[UrlRecord {
+                run_id: "run-b".into(),
+                url: "https://run-b.test/".into(),
+                title: Some("Run B Page".into()),
+                source_query: "Noise: quiet".into(),
+                status: UrlStatus::Fetched,
+                html_path: None,
+                markdown_path: Some(md_path),
+                error: None,
+            }])
+            .unwrap();
+
+        // Plant a valid memory file copied from another run (`run-a`).
+        let foreign = FollowupMemory {
+            run_id: "run-a".into(),
+            prompt: "other".into(),
+            synthesis_markdown: "other".into(),
+            source_cards: vec![],
+        };
+        fs::write(
+            run_dir.join(FOLLOWUP_MEMORY_FILENAME),
+            serde_json::to_string(&foreign).unwrap(),
+        )
+        .unwrap();
+
+        let settings = Settings::from_env_map(&HashMap::new());
+        let loaded = load_followup_memory(
+            &storage,
+            "run-b",
+            &run_dir,
+            "quiet dishwasher",
+            "# Synthesis",
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(loaded.run_id, "run-b");
+        assert_eq!(loaded.source_cards.len(), 1);
+        assert_eq!(loaded.source_cards[0].url, "https://run-b.test/");
     }
 }

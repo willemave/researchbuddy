@@ -338,6 +338,11 @@ async fn archive_searches_fall_back_and_refusals_stop_the_lane() {
         paths(&no_archive).await,
         [ARCHIVE, RECENT, RECENT, "/users"]
     );
+    // Archive 403 refusal is recorded separately ($0) alongside the two recent fallbacks.
+    assert_eq!(results.attempts.len(), 3);
+    assert!(results.attempts[0].result.is_err());
+    assert_eq!(results.failed_search_usages.len(), 1);
+    assert_eq!(results.failed_search_usages[0].estimated_usd, Some(0.0));
     assert_eq!(results.sources.len(), 5);
 
     // A rate limit on searches must not cost the kept posts their authors.
@@ -372,14 +377,83 @@ async fn archive_searches_fall_back_and_refusals_stop_the_lane() {
     assert_eq!(paths(&no_credit).await.len(), 1);
     assert!(results.attempts[0].result.is_err() && results.sources.is_empty());
 
-    // A lost answer may still be billed, so its posts stay counted and nothing is sent twice.
+    // A lost answer may still be billed, so its posts stay counted, each query is sent once
+    // without replay, and failed usages are recorded with unknown cost.
     let broken = MockServer::start().await;
     Mock::given(path(RECENT))
         .respond_with(ResponseTemplate::new(500))
         .mount(&broken)
         .await;
-    collect(&broken, XLaneSize::Small, false).await;
-    assert_eq!(paths(&broken).await.len(), 2);
+    let lost = collect(&broken, XLaneSize::Small, false).await;
+    let sent_reqs = broken.received_requests().await.unwrap();
+    assert_eq!(sent_reqs.len(), 2);
+    let sent_queries: std::collections::HashSet<String> = sent_reqs
+        .iter()
+        .map(|r| {
+            r.url
+                .query_pairs()
+                .find(|(k, _)| k == "query")
+                .unwrap()
+                .1
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(sent_queries.len(), 2, "lost queries must not replay");
+    assert_eq!(lost.failed_search_usages.len(), 2);
+    assert!(lost
+        .failed_search_usages
+        .iter()
+        .all(|u| u.estimated_usd.is_none()));
+}
+
+#[tokio::test]
+async fn x_usage_bills_raw_returned_counts_and_records_failed_author_lookups() {
+    let server = MockServer::start().await;
+    let created_at = recent_timestamp();
+    Mock::given(path(RECENT))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [
+                {
+                    "id": "1", "author_id": "a1", "conversation_id": "1",
+                    "text": "Valid post about database failover behavior in production",
+                    "created_at": created_at,
+                    "public_metrics": {"like_count": 5, "retweet_count": 0, "quote_count": 0, "reply_count": 0}
+                },
+                // Malformed item missing text is still counted in raw X response billing.
+                {"id": "2", "author_id": "a2"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(path("/users"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+
+    let plan = XPlan {
+        queries: 1,
+        posts_per_query: 10,
+        authors: 5,
+        threads: 0,
+        replies_per_thread: 0,
+    };
+    let results = client(&server)
+        .collect(
+            plan,
+            &[XQuery {
+                query: "database failover".into(),
+                archive: false,
+            }],
+        )
+        .await;
+    let page = results.attempts[0].result.as_ref().unwrap();
+    assert_eq!(page.usage.returned_results, 2);
+    assert!((page.usage.estimated_usd.unwrap() - 0.010).abs() < 1e-9);
+    // Failed 500 author lookup is retained with unknown billing (estimated_usd: None).
+    let lookup = results.author_lookup.as_ref().unwrap();
+    assert_eq!(lookup.requested_results, 1);
+    assert_eq!(lookup.returned_results, 0);
+    assert_eq!(lookup.estimated_usd, None);
 }
 
 /// Plans one web lane and two X searches, and keeps the prompts.
