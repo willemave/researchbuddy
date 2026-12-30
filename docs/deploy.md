@@ -106,7 +106,7 @@ This runs `cargo fmt --check`, `clippy`, the offline tests and a release build, 
 - The `researchbuddy` binary and `ffmpeg`
 - `codex`, `claude` or `amp`, installed and logged in
 - One search provider: run `researchbuddy setup`, or set its API key in the environment
-- Chrome, only for pages that a plain request cannot read or for searches without an API key
+- Chrome, only as a fallback for pages that a plain request and provider content API cannot read
 
 ## Important limitation
 

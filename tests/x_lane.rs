@@ -150,7 +150,15 @@ async fn each_size_stays_under_its_price() {
         let spent: f64 = results
             .attempts
             .iter()
-            .map(|a| a.result.as_ref().unwrap().usage.estimated_usd.unwrap())
+            .map(|a| {
+                a.attempt
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .usage
+                    .estimated_usd
+                    .unwrap()
+            })
             .chain(looked_up.estimated_usd)
             .sum();
         assert!((spent - max_usd).abs() < 1e-9, "{size:?} spent {spent}");
@@ -340,10 +348,37 @@ async fn archive_searches_fall_back_and_refusals_stop_the_lane() {
     );
     // Archive 403 refusal is recorded separately ($0) alongside the two recent fallbacks.
     assert_eq!(results.attempts.len(), 3);
-    assert!(results.attempts[0].result.is_err());
-    assert_eq!(results.failed_search_usages.len(), 1);
-    assert_eq!(results.failed_search_usages[0].estimated_usd, Some(0.0));
+    assert!(results.attempts[0].attempt.result.is_err());
+    assert_eq!(
+        results.attempts[0]
+            .failed_usage
+            .as_ref()
+            .unwrap()
+            .estimated_usd,
+        Some(0.0)
+    );
     assert_eq!(results.sources.len(), 5);
+
+    // After an archive 403 fallback, a subsequent 429/402 on recent must still latch `stopped`.
+    let fallback_then_limited = MockServer::start().await;
+    Mock::given(path(ARCHIVE))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&fallback_then_limited)
+        .await;
+    Mock::given(path(RECENT))
+        .respond_with(ResponseTemplate::new(429))
+        .mount(&fallback_then_limited)
+        .await;
+    let limited_after_fallback = collect(&fallback_then_limited, XLaneSize::Medium, true).await;
+    assert_eq!(paths(&fallback_then_limited).await, [ARCHIVE, RECENT]);
+    assert_eq!(
+        limited_after_fallback.attempts[1]
+            .failed_usage
+            .as_ref()
+            .unwrap()
+            .estimated_usd,
+        Some(0.0)
+    );
 
     // A rate limit on searches must not cost the kept posts their authors.
     let limited = MockServer::start().await;
@@ -375,7 +410,15 @@ async fn archive_searches_fall_back_and_refusals_stop_the_lane() {
         .await;
     let results = collect(&no_credit, XLaneSize::Medium, false).await;
     assert_eq!(paths(&no_credit).await.len(), 1);
-    assert!(results.attempts[0].result.is_err() && results.sources.is_empty());
+    assert!(results.attempts[0].attempt.result.is_err() && results.sources.is_empty());
+    assert_eq!(
+        results.attempts[0]
+            .failed_usage
+            .as_ref()
+            .unwrap()
+            .estimated_usd,
+        Some(0.0)
+    );
 
     // A lost answer may still be billed, so its posts stay counted, each query is sent once
     // without replay, and failed usages are recorded with unknown cost.
@@ -399,11 +442,11 @@ async fn archive_searches_fall_back_and_refusals_stop_the_lane() {
         })
         .collect();
     assert_eq!(sent_queries.len(), 2, "lost queries must not replay");
-    assert_eq!(lost.failed_search_usages.len(), 2);
+    assert_eq!(lost.attempts.len(), 2);
     assert!(lost
-        .failed_search_usages
+        .attempts
         .iter()
-        .all(|u| u.estimated_usd.is_none()));
+        .all(|a| a.failed_usage.as_ref().unwrap().estimated_usd.is_none()));
 }
 
 #[tokio::test]
@@ -446,7 +489,7 @@ async fn x_usage_bills_raw_returned_counts_and_records_failed_author_lookups() {
             }],
         )
         .await;
-    let page = results.attempts[0].result.as_ref().unwrap();
+    let page = results.attempts[0].attempt.result.as_ref().unwrap();
     assert_eq!(page.usage.returned_results, 2);
     assert!((page.usage.estimated_usd.unwrap() - 0.010).abs() < 1e-9);
     // Failed 500 author lookup is retained with unknown billing (estimated_usd: None).

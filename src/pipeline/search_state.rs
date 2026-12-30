@@ -12,7 +12,7 @@ use crate::config::Settings;
 use crate::pipeline::review::RunCtx;
 use crate::pipeline::telemetry::{SearchOutcome, SearchSource, TelemetryEvent};
 use crate::providers::search::SearchPage;
-use crate::retrieval::{canonical_url, Candidate, Discovery};
+use crate::retrieval::{canonical_url, is_published_key, Candidate, Discovery};
 
 /// Everything that changes what the provider returns. The provider itself is fixed per run.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -23,19 +23,99 @@ struct SearchKey {
 }
 
 #[derive(Default)]
-struct DiscoveryLedger {
-    /// Unified discovery lists shared across every alias key of a work.
-    groups: Vec<Vec<Discovery>>,
+struct WorkGroup {
+    discoveries: Vec<Discovery>,
+    published_id: Option<String>,
+    claimed: bool,
+}
+
+#[derive(Default)]
+struct WorkLedger {
+    /// Unified work groups tracking discoveries, published IDs, and claim ownership together.
+    groups: Vec<WorkGroup>,
     key_to_group: HashMap<String, usize>,
+    /// Dead canonical URLs that failed every reader; never re-claimed even if the work is released.
+    failed_urls: HashSet<String>,
+}
+
+impl WorkLedger {
+    fn non_conflicting_groups(&self, keys: &[String], own_pub: Option<&str>) -> Vec<usize> {
+        let mut matched: Vec<usize> = keys
+            .iter()
+            .filter_map(|key| self.key_to_group.get(key).copied())
+            .filter(|&group_id| {
+                let existing_pub = self.groups[group_id].published_id.as_deref();
+                !matches!((own_pub, existing_pub), (Some(a), Some(b)) if a != b)
+            })
+            .collect();
+        matched.sort_unstable();
+        matched.dedup();
+        matched
+    }
+
+    /// Ensure all non-conflicting keys for a work point to one merged group and return its index.
+    fn merge_keys(&mut self, keys: &[String]) -> usize {
+        let own_pub = keys.iter().find(|k| is_published_key(k)).cloned();
+        let matched = self.non_conflicting_groups(keys, own_pub.as_deref());
+        let target = if let Some(&first) = matched.first() {
+            first
+        } else {
+            self.groups.push(WorkGroup {
+                published_id: own_pub.clone(),
+                ..WorkGroup::default()
+            });
+            self.groups.len() - 1
+        };
+        if self.groups[target].published_id.is_none() {
+            self.groups[target].published_id = own_pub.clone();
+        }
+        for &other in matched.iter().skip(1) {
+            let moved = std::mem::take(&mut self.groups[other]);
+            extend_unique_discoveries(&mut self.groups[target].discoveries, moved.discoveries);
+            self.groups[target].claimed |= moved.claimed;
+            if self.groups[target].published_id.is_none() {
+                self.groups[target].published_id = moved.published_id;
+            }
+            for group_id in self.key_to_group.values_mut() {
+                if *group_id == other {
+                    *group_id = target;
+                }
+            }
+        }
+        for key in keys {
+            // Never overwrite a key already owned by a group with a different published ID.
+            let conflicts_existing = self.key_to_group.get(key).is_some_and(|&gid| {
+                matches!(
+                    (own_pub.as_deref(), self.groups[gid].published_id.as_deref()),
+                    (Some(a), Some(b)) if a != b
+                )
+            });
+            if !conflicts_existing {
+                self.key_to_group.insert(key.clone(), target);
+            }
+        }
+        target
+    }
+
+    fn is_claimed(&self, keys: &[String]) -> bool {
+        if keys.iter().any(|key| self.failed_urls.contains(key)) {
+            return true;
+        }
+        let own_pub = keys
+            .iter()
+            .find(|k| is_published_key(k))
+            .map(String::as_str);
+        self.non_conflicting_groups(keys, own_pub)
+            .into_iter()
+            .any(|gid| self.groups[gid].claimed)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct SharedSearchState {
     sent: Mutex<HashMap<SearchKey, Arc<OnceCell<SearchPage>>>>,
-    /// Keys (URLs and work ids) of every work already taken by a lane.
-    claimed: Mutex<HashSet<String>>,
-    /// Each work's alias keys point to one shared discovery list.
-    discoveries: Mutex<DiscoveryLedger>,
+    /// Unified discovery provenance, claim ownership, and dead-URL tracking under one lock.
+    ledger: Mutex<WorkLedger>,
     errors: Mutex<Vec<String>>,
     successes: AtomicUsize,
 }
@@ -54,92 +134,65 @@ impl SharedSearchState {
     }
 
     /// Record which lane found each work, including works no lane goes on to read.
-    /// Merges alias groups transitively so earlier URLs gain discoveries from later aliases, and
-    /// propagates existing claims to newly learned alias URLs of an already-claimed work.
+    /// Merges non-conflicting alias groups transitively so earlier URLs gain discoveries from
+    /// later aliases, and newly learned aliases automatically inherit the work's claim state.
     pub(crate) fn record_discoveries(&self, lane: &str, works: &[Candidate<'_>]) {
-        let mut ledger = self.discoveries.lock().expect("discoveries lock poisoned");
-        let mut claimed = self.claimed.lock().expect("claimed lock poisoned");
+        let mut ledger = self.ledger.lock().expect("work ledger lock poisoned");
         for work in works {
-            let mut matched: Vec<usize> = work
-                .keys
-                .iter()
-                .filter_map(|key| ledger.key_to_group.get(key).copied())
-                .collect();
-            matched.sort_unstable();
-            matched.dedup();
-
-            let target = if let Some(&first) = matched.first() {
-                first
-            } else {
-                ledger.groups.push(Vec::new());
-                ledger.groups.len() - 1
-            };
-
-            // Merge any other previously separate alias groups into `target`.
-            for &other in matched.iter().skip(1) {
-                let moved = std::mem::take(&mut ledger.groups[other]);
-                extend_unique_discoveries(&mut ledger.groups[target], moved);
-                for group_id in ledger.key_to_group.values_mut() {
-                    if *group_id == other {
-                        *group_id = target;
-                    }
-                }
-            }
-
+            let target = ledger.merge_keys(&work.keys);
             let found = work.discoveries.iter().map(|d| Discovery {
                 lane: Some(lane.to_string()),
                 ..d.clone()
             });
-            extend_unique_discoveries(&mut ledger.groups[target], found);
-            for key in &work.keys {
-                ledger.key_to_group.insert(key.clone(), target);
-            }
-
-            // If any key of this work is already claimed, bind newly discovered aliases to that
-            // claim so a later bare URL without metadata cannot take a second slot.
-            if work.keys.iter().any(|key| claimed.contains(key)) {
-                claimed.extend(work.keys.iter().cloned());
-            }
+            extend_unique_discoveries(&mut ledger.groups[target].discoveries, found);
         }
     }
 
     pub(crate) fn discoveries_for(&self, url: &str, work_id: Option<&str>) -> Vec<Discovery> {
-        let ledger = self.discoveries.lock().expect("discoveries lock poisoned");
+        let ledger = self.ledger.lock().expect("work ledger lock poisoned");
         let group = work_id
             .and_then(|id| ledger.key_to_group.get(id).copied())
             .or_else(|| ledger.key_to_group.get(&canonical_url(url)?).copied());
         group
             .and_then(|idx| ledger.groups.get(idx))
-            .cloned()
+            .map(|g| g.discoveries.clone())
             .unwrap_or_default()
     }
 
-    pub(crate) fn claimed(&self) -> HashSet<String> {
-        self.claimed.lock().expect("claimed lock poisoned").clone()
+    /// True when any key is a failed dead URL or belongs to a non-conflicting claimed work.
+    pub(crate) fn is_claimed(&self, keys: &[String]) -> bool {
+        self.ledger
+            .lock()
+            .expect("work ledger lock poisoned")
+            .is_claimed(keys)
     }
 
-    /// True when no lane had this work yet, under any of its keys. The caller then owns it.
+    /// True when no lane owns this work yet and none of its URLs already failed. The caller then
+    /// owns the work group.
     pub(crate) fn claim(&self, keys: &[String]) -> bool {
-        let mut claimed = self.claimed.lock().expect("claimed lock poisoned");
-        if keys.iter().any(|key| claimed.contains(key)) {
+        let mut ledger = self.ledger.lock().expect("work ledger lock poisoned");
+        if ledger.is_claimed(keys) {
             return false;
         }
-        claimed.extend(keys.iter().cloned());
+        let target = ledger.merge_keys(keys);
+        ledger.groups[target].claimed = true;
         true
     }
 
-    /// When every version a lane tried for a work failed, keep the dead URLs claimed so no lane
-    /// retries them, but release work-level identifiers so another lane can try a readable version.
+    /// When every version a lane tried for a work failed, mark those dead URLs permanently failed
+    /// and release claim ownership on the work group so any untried alias URL can still be read.
     pub(crate) fn release_failed_work(&self, keys: &[String], failed_urls: &[String]) {
-        let mut claimed = self.claimed.lock().expect("claimed lock poisoned");
-        let failed: HashSet<&str> = failed_urls.iter().map(String::as_str).collect();
-        for key in keys {
-            if !failed.contains(key.as_str()) {
-                claimed.remove(key);
-            }
+        let mut ledger = self.ledger.lock().expect("work ledger lock poisoned");
+        let own_pub = keys
+            .iter()
+            .find(|k| is_published_key(k))
+            .map(String::as_str);
+        let matched = ledger.non_conflicting_groups(keys, own_pub);
+        for gid in matched {
+            ledger.groups[gid].claimed = false;
         }
         for url in failed_urls {
-            claimed.insert(url.clone());
+            ledger.failed_urls.insert(url.clone());
         }
     }
 
@@ -314,13 +367,57 @@ mod tests {
         assert_eq!(a_disc.len(), 2, "{a_disc:?}");
         assert!(!state.claim(&["https://b.test/paper".to_string()]));
 
-        // If Lane 1 failed to read A, dead url_A stays blocked while a fresh readable URL for the
-        // same work can still be claimed by another lane.
+        // If Lane 1 failed to read A, dead url_A stays blocked while previously discovered alias
+        // url_B is cleanly unblocked so another lane can read it.
         state.release_failed_work(&a_works[0].keys, &["https://a.test/paper".to_string()]);
         assert!(!state.claim(&["https://a.test/paper".to_string()]));
-        assert!(state.claim(&[
-            "https://c.test/paper".to_string(),
-            a_works[0].keys[1].clone()
-        ]));
+        assert!(state.claim(&["https://b.test/paper".to_string()]));
+    }
+
+    #[test]
+    fn distinct_published_dois_with_shared_title_keep_separate_discoveries_and_claims() {
+        let state = SharedSearchState::default();
+        let title = "Five ways to grow tomatoes indoors";
+        let d1_page = single_page(
+            "q1",
+            SearchHit {
+                url: "https://doi.org/10.1000/first".into(),
+                title: Some(title.into()),
+                author: Some("Ada Smith".into()),
+                published_date: Some("2026-03-01".into()),
+                ..Default::default()
+            },
+        );
+        let d2_page = single_page(
+            "q2",
+            SearchHit {
+                url: "https://doi.org/10.1000/second".into(),
+                title: Some(title.into()),
+                author: Some("Smith, Ada".into()),
+                published_date: Some("2026-03-05".into()),
+                ..Default::default()
+            },
+        );
+        let d1_works = group_hits(std::slice::from_ref(&d1_page));
+        state.record_discoveries("Lane 1", &d1_works);
+        assert!(state.claim(&d1_works[0].keys));
+
+        let d2_works = group_hits(std::slice::from_ref(&d2_page));
+        state.record_discoveries("Lane 2", &d2_works);
+        assert!(!state.is_claimed(&d2_works[0].keys));
+        assert!(state.claim(&d2_works[0].keys));
+
+        assert_eq!(
+            state
+                .discoveries_for("https://doi.org/10.1000/first", Some("doi:10.1000/first"))
+                .len(),
+            1
+        );
+        assert_eq!(
+            state
+                .discoveries_for("https://doi.org/10.1000/second", Some("doi:10.1000/second"))
+                .len(),
+            1
+        );
     }
 }

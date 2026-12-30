@@ -160,10 +160,14 @@ pub struct XSource {
     pub query: String,
 }
 
+pub struct XSearchAttempt {
+    pub attempt: SearchAttempt,
+    /// Usage for a failed attempt (`Some(0.0)` for unbilled 4xx, `None` for 5xx/lost responses).
+    pub failed_usage: Option<SearchUsage>,
+}
+
 pub struct XResults {
-    pub attempts: Vec<SearchAttempt>,
-    /// Usage records for failed search attempts (0 USD for 403/404 refusals, unknown for lost responses).
-    pub failed_search_usages: Vec<SearchUsage>,
+    pub attempts: Vec<XSearchAttempt>,
     pub author_lookup: Option<SearchUsage>,
     pub sources: Vec<XSource>,
 }
@@ -180,9 +184,14 @@ impl XError {
         matches!(self.status, Some(401 | 402 | 403 | 429))
     }
 
-    /// X refused before it returned anything, so nothing was billed.
-    fn is_refusal(&self) -> bool {
+    /// Archive search is unavailable on this plan, so fall back to recent search.
+    fn is_archive_refusal(&self) -> bool {
         matches!(self.status, Some(403 | 404))
+    }
+
+    /// Client-side refusal before X returned billable items (4xx).
+    fn is_unbilled_client_error(&self) -> bool {
+        matches!(self.status, Some(400..=499))
     }
 }
 
@@ -315,7 +324,6 @@ impl XClient {
             last_archive_search: None,
             stopped: false,
             attempts: Vec::new(),
-            failed_search_usages: Vec::new(),
         };
         let mut posts = Vec::new();
         for planned in queries.iter().take(plan.queries) {
@@ -372,7 +380,6 @@ impl XClient {
         }
         XResults {
             attempts: lane.attempts,
-            failed_search_usages: lane.failed_search_usages,
             author_lookup,
             sources: kept
                 .iter()
@@ -394,8 +401,7 @@ struct Lane<'a> {
     archive_refused: bool,
     last_archive_search: Option<Instant>,
     stopped: bool,
-    attempts: Vec<SearchAttempt>,
-    failed_search_usages: Vec<SearchUsage>,
+    attempts: Vec<XSearchAttempt>,
 }
 
 impl Lane<'_> {
@@ -411,18 +417,18 @@ impl Lane<'_> {
             let started = Instant::now();
             let archive_res = self.client.search(query, max, true).await;
             let latency_ms = started.elapsed().as_millis() as u64;
-            if archive_res.as_ref().is_err_and(XError::is_refusal) {
+            if archive_res.as_ref().is_err_and(XError::is_archive_refusal) {
                 self.archive_refused = true;
-                // Record the archive refusal separately before falling back to recent search.
-                self.record_outcome(query, max, archive_res, latency_ms);
+                // Record the archive refusal separately without latching `stopped` for fallback.
+                self.record_outcome(query, max, archive_res, latency_ms, false);
             } else {
-                return self.record_outcome(query, max, archive_res, latency_ms);
+                return self.record_outcome(query, max, archive_res, latency_ms, true);
             }
         }
         let started = Instant::now();
         let result = self.client.search(query, max, false).await;
         let latency_ms = started.elapsed().as_millis() as u64;
-        self.record_outcome(query, max, result, latency_ms)
+        self.record_outcome(query, max, result, latency_ms, true)
     }
 
     fn record_outcome(
@@ -431,9 +437,10 @@ impl Lane<'_> {
         max: usize,
         result: Result<(Vec<Post>, usize), XError>,
         latency_ms: u64,
+        stop_on_final: bool,
     ) -> Vec<Post> {
-        self.stopped = result.as_ref().is_err_and(XError::is_final) && !self.archive_refused;
-        let (posts, attempt_result) = match result {
+        self.stopped |= stop_on_final && result.as_ref().is_err_and(XError::is_final);
+        let (posts, attempt_result, failed_usage) = match result {
             Ok((posts, raw_count)) => {
                 let page = SearchPage {
                     provider: "x".into(),
@@ -441,18 +448,21 @@ impl Lane<'_> {
                     hits: Vec::new(),
                     usage: billed(max, raw_count, USD_PER_POST),
                 };
-                (posts, Ok(page))
+                (posts, Ok(page), None)
             }
             Err(err) => {
-                self.failed_search_usages.push(failed_usage(max, &err));
-                (Vec::new(), Err(anyhow!("{}", err.message)))
+                let usage = failed_usage(max, &err);
+                (Vec::new(), Err(anyhow!("{}", err.message)), Some(usage))
             }
         };
-        self.attempts.push(SearchAttempt {
-            provider: "x",
-            query: query.to_string(),
-            result: attempt_result,
-            latency_ms,
+        self.attempts.push(XSearchAttempt {
+            attempt: SearchAttempt {
+                provider: "x",
+                query: query.to_string(),
+                result: attempt_result,
+                latency_ms,
+            },
+            failed_usage,
         });
         posts
     }
@@ -462,8 +472,8 @@ fn failed_usage(requested: usize, err: &XError) -> SearchUsage {
     SearchUsage {
         requested_results: requested,
         returned_results: 0,
-        // Refusals returned nothing; lost/5xx responses may still have been billed.
-        estimated_usd: err.is_refusal().then_some(0.0),
+        // 4xx client rejections return no billable items; 5xx/transport errors have unknown billing.
+        estimated_usd: err.is_unbilled_client_error().then_some(0.0),
         ..Default::default()
     }
 }

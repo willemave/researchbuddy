@@ -8,6 +8,7 @@ mod coverage;
 mod work;
 
 pub use coverage::{is_text_relevant, rank_by_coverage, CoveredHit, SentQuery};
+pub(crate) use work::is_published_key;
 pub use work::published_id;
 
 /// Admit the original question and distinct planner/refiner suggestions in priority order.
@@ -233,7 +234,11 @@ fn merge_hits(hits: &[&SearchHit]) -> SearchHit {
 /// Fuse result lists into works that share no key with `seen`, best first.
 /// Supply pages in planner order. Network completion order must not break ties.
 pub fn reconcile(pages: &[SearchPage], seen: &HashSet<String>, limit: usize) -> Vec<RankedHit> {
-    rank_unclaimed(group_hits(pages), seen, limit)
+    rank_unclaimed(
+        group_hits(pages),
+        |keys| keys.iter().any(|key| seen.contains(key)),
+        limit,
+    )
 }
 
 /// The works that the result lists contain, in the order found.
@@ -277,19 +282,46 @@ pub(crate) fn group_hits(pages: &[SearchPage]) -> Vec<Candidate<'_>> {
         candidates[slot].add(item, page);
     }
 
+    // Strip any weak `title:` key shared by works with distinct published IDs so downstream
+    // discovery ledgers and claim checks never conflate them.
+    let mut title_pubs: HashMap<String, HashSet<String>> = HashMap::new();
+    for c in &candidates {
+        if let Some(pub_id) = c.keys.iter().find(|k| work::is_published_key(k)) {
+            for k in c.keys.iter().filter(|k| work::is_title_key(k)) {
+                title_pubs
+                    .entry(k.clone())
+                    .or_default()
+                    .insert(pub_id.clone());
+            }
+        }
+    }
+    let conflicted_titles: HashSet<String> = title_pubs
+        .into_iter()
+        .filter(|(_, pubs)| pubs.len() > 1)
+        .map(|(title, _)| title)
+        .collect();
+    if !conflicted_titles.is_empty() {
+        for c in &mut candidates {
+            c.keys.retain(|k| !conflicted_titles.contains(k));
+        }
+    }
+
     candidates
 }
 
-/// Rank the works that share no key with `seen`. They must be excluded first, because a claimed
-/// page would otherwise push down other pages of its host.
-pub(crate) fn rank_unclaimed(
+/// Rank the works not excluded by `is_claimed`. Claimed works must be excluded first, because a
+/// claimed page would otherwise push down other pages of its host.
+pub(crate) fn rank_unclaimed<F>(
     candidates: Vec<Candidate<'_>>,
-    seen: &HashSet<String>,
+    mut is_claimed: F,
     limit: usize,
-) -> Vec<RankedHit> {
+) -> Vec<RankedHit>
+where
+    F: FnMut(&[String]) -> bool,
+{
     let mut ranked: Vec<RankedHit> = candidates
         .into_iter()
-        .filter(|c| !c.keys.iter().any(|key| seen.contains(key)))
+        .filter(|c| !is_claimed(&c.keys))
         .map(Candidate::into_ranked)
         .collect();
     ranked.sort_by(|a, b| b.fusion_score.total_cmp(&a.fusion_score));
@@ -375,10 +407,14 @@ mod tests {
             &["https://a.test/1", "https://a.test/2", "https://b.test/1"],
         )];
         let seen = HashSet::from([canonical_url("https://a.test/1").unwrap()]);
-        let urls: Vec<_> = rank_unclaimed(group_hits(&pages), &seen, usize::MAX)
-            .into_iter()
-            .map(|r| r.hit.url)
-            .collect();
+        let urls: Vec<_> = rank_unclaimed(
+            group_hits(&pages),
+            |keys| keys.iter().any(|key| seen.contains(key)),
+            usize::MAX,
+        )
+        .into_iter()
+        .map(|r| r.hit.url)
+        .collect();
         assert_eq!(urls, ["https://a.test/2", "https://b.test/1"]);
     }
 

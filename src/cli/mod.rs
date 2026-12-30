@@ -36,8 +36,8 @@ use crate::domain::{
 };
 use crate::llm::{LlmRunner, LocalHarnessRunner};
 use crate::pipeline::{
-    answer_followup_question, load_followup_memory, refresh_cards_for_question, run_review,
-    ReviewDeps, StdoutReporter,
+    answer_followup_question, load_followup_memory, refresh_cards_for_question,
+    run_admitted_review, run_new_review, ReviewDeps, StdoutReporter,
 };
 use crate::providers::browser::build_http_client;
 use crate::providers::media::{
@@ -542,21 +542,6 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
     println!("Watch: {watch_cmd}");
     println!("Log: {}", actual_log_path.display());
     Ok(0)
-}
-
-async fn run_new_review(
-    request: &ReviewRunRequest,
-    deps: &ReviewDeps,
-) -> Result<crate::domain::ReviewRunResult> {
-    run_review(request, deps, None, true).await
-}
-
-async fn run_admitted_review(
-    request: &ReviewRunRequest,
-    deps: &ReviewDeps,
-    run_id: String,
-) -> Result<crate::domain::ReviewRunResult> {
-    run_review(request, deps, Some(run_id), false).await
 }
 
 async fn handle_foreground_run(args: StartArgs, settings: Settings) -> Result<i32> {

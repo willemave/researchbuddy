@@ -113,16 +113,18 @@ fn valid_year_month(raw: &str) -> Option<&str> {
     (1..=12).contains(&month).then_some(ym)
 }
 
-pub(super) fn is_published_key(key: &str) -> bool {
+pub(crate) fn is_published_key(key: &str) -> bool {
     key.starts_with(ARXIV) || key.starts_with(DOI)
+}
+
+pub(super) fn is_title_key(key: &str) -> bool {
+    key.starts_with(TITLE)
 }
 
 /// Label for a group of results. A title match names a work only when it joined several URLs.
 pub(super) fn work_id(keys: &[String], versions: usize) -> Option<String> {
-    let published = keys
-        .iter()
-        .find(|k| k.starts_with(ARXIV) || k.starts_with(DOI));
-    let by_title = keys.iter().find(|k| versions > 1 && k.starts_with(TITLE));
+    let published = keys.iter().find(|k| is_published_key(k));
+    let by_title = keys.iter().find(|k| versions > 1 && is_title_key(k));
     published.or(by_title).cloned()
 }
 

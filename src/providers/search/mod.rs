@@ -380,17 +380,8 @@ impl SearchProvider {
         self.backend.name()
     }
 
-    /// Whether the provider can also return the text of a page.
-    pub fn returns_page_text(&self) -> bool {
-        true
-    }
-
     pub fn supports_categories(&self) -> bool {
         matches!(self.backend, SearchBackend::Exa { .. })
-    }
-
-    pub fn limiter(&self) -> SearchLimiter {
-        SearchLimiter::default()
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<SearchPage> {

@@ -79,7 +79,7 @@ impl ReviewDeps {
             http_client.clone(),
             &settings,
         )?);
-        let search_limiter = search_provider.limiter();
+        let search_limiter = SearchLimiter::default();
         let storage = Storage::new(settings.database_path.clone());
         let browser: Arc<dyn BrowserFetcher> = Arc::new(LazyChromiumFetcher::new(allow_headful));
         let x_client = (!settings.x_bearer_token.is_empty())
@@ -96,6 +96,23 @@ impl ReviewDeps {
             reporter,
         })
     }
+}
+
+/// Start and persist a brand-new review run.
+pub async fn run_new_review(
+    request: &ReviewRunRequest,
+    deps: &ReviewDeps,
+) -> Result<ReviewRunResult> {
+    run_review(request, deps, None, true).await
+}
+
+/// Execute a review run whose database record was already admitted by `start`.
+pub async fn run_admitted_review(
+    request: &ReviewRunRequest,
+    deps: &ReviewDeps,
+    run_id: String,
+) -> Result<ReviewRunResult> {
+    run_review(request, deps, Some(run_id), false).await
 }
 
 pub async fn run_review(

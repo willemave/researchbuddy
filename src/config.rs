@@ -509,11 +509,6 @@ const AGENT_SEARCH_KEYS: &[&str] = &[
     "FIRECRAWL_API_KEY",
 ];
 
-/// A supported search provider named in another agent's config.
-fn parse_shared_provider(raw: &str) -> Option<SearchProviderName> {
-    SearchProviderName::parse(raw)
-}
-
 pub const X_TOKEN_KEYS: &[&str] = &["X_BEARER_TOKEN", "X_APP_BEARER_TOKEN"];
 
 /// Resolve the effective X bearer token within one environment map, preferring `X_BEARER_TOKEN`.
@@ -540,7 +535,7 @@ fn load_selected_dotenv(path: &Path, keys: &[&str], target_env: &mut HashMap<Str
         if cleaned.is_empty() {
             continue;
         }
-        if key == "SEARCH_PROVIDER" && parse_shared_provider(cleaned).is_none() {
+        if key == "SEARCH_PROVIDER" && SearchProviderName::parse(cleaned).is_none() {
             continue;
         }
         layer.entry(key).or_insert_with(|| cleaned.to_string());
@@ -589,7 +584,7 @@ fn load_openclaw_config(path: &Path, target_env: &mut HashMap<String, String>) {
 
     let explicit = read_nested(&payload, &["tools", "web", "search", "provider"])
         .and_then(Value::as_str)
-        .and_then(parse_shared_provider);
+        .and_then(SearchProviderName::parse);
 
     let order: Vec<SearchProviderName> = match explicit {
         Some(p) => vec![p],

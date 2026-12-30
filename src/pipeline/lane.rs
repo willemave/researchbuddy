@@ -482,7 +482,7 @@ impl LaneRun<'_> {
 
         let works = group_hits(&pages);
         ctx.searches.record_discoveries(&self.job.lane.name, &works);
-        let ranked = rank_unclaimed(works, &ctx.searches.claimed(), usize::MAX);
+        let ranked = rank_unclaimed(works, |keys| ctx.searches.is_claimed(keys), usize::MAX);
         let candidate_count = ranked.len();
         let sent: Vec<SentQuery> = web_queries
             .iter()
