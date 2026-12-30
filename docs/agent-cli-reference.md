@@ -17,7 +17,7 @@ Behavior:
 Usage: `researchbuddy start "<prompt>" --domain services|product|dining|tech|science|business|general [--x off|small|medium|large] [--json]`
 Purpose: Start a new research prompt in the background and make it current.
 Behavior:
-- Refuses to start when another ResearchBuddy run is already active.
+- Refuses to start when another ResearchBuddy run is already active, or when no search key is set and Chrome is not chosen. Then ask the user to run `researchbuddy setup`.
 - Returns the run ID, PID, log path, and exact status/watch commands.
 - Writes artifacts under `~/.researchbuddy/storage/<run_id>/` by default.
 - Use `--json` for machine-readable startup output.

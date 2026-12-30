@@ -834,6 +834,21 @@ fn setup_saves_an_explicit_provider_and_doctor_accepts_it() {
 }
 
 #[test]
+fn a_run_without_a_search_key_stops_before_it_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    for command in ["start", "run"] {
+        setup_cmd(tmp.path())
+            .args([command, "quiet dishwasher", "--domain", "product"])
+            .timeout(std::time::Duration::from_secs(30))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("EXA_API_KEY"))
+            .stderr(predicate::str::contains("researchbuddy setup"));
+    }
+    assert!(!tmp.path().join("storage").exists());
+}
+
+#[test]
 fn setup_without_a_terminal_asks_for_flags() {
     let tmp = tempfile::tempdir().unwrap();
     setup_cmd(tmp.path())

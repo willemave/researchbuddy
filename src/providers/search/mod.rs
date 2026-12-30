@@ -346,7 +346,7 @@ impl SearchBackend {
 
 impl SearchProvider {
     pub fn from_settings(client: Client, settings: &Settings) -> Result<Self> {
-        let provider = settings.effective_search_provider()?;
+        let provider = settings.ready_search_provider()?;
         let backend = match provider {
             SearchProviderName::Exa => SearchBackend::Exa {
                 search_type: settings.exa_search_type.clone(),
@@ -660,6 +660,7 @@ mod tests {
     fn highlights_are_budgeted_and_stay_separate_from_fetched_documents() {
         let settings = crate::config::Settings::from_env_map(&std::collections::HashMap::from([
             ("SEARCH_PROVIDER".into(), "exa".into()),
+            ("EXA_API_KEY".into(), "test-key".into()),
             ("EXA_CONTENTS_MODE".into(), "highlights".into()),
             ("EXA_MAX_CHARACTERS".into(), "4000".into()),
         ]));

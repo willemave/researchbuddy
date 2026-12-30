@@ -450,7 +450,7 @@ fn handle_start(args: StartArgs, settings: &Settings, storage: &Storage) -> Resu
         "prompt",
     )?;
     // Report bad settings here, not later in a background worker log.
-    settings.effective_search_provider()?;
+    settings.ready_search_provider()?;
     settings.effective_x_lane(args.x, XLaneSize::Off)?;
     storage.init_db()?;
 

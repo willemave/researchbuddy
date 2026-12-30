@@ -27,7 +27,7 @@ Example:
 ## `researchbuddy start "<prompt>" --domain services|product|dining|tech|science|business|general [--x off|small|medium|large] [--json]`
 Start a new research prompt in the background and make it current.
 
-- Refuses to start when another ResearchBuddy run is already active.
+- Refuses to start when another ResearchBuddy run is already active, or when no search key is set and Chrome is not chosen.
 - Returns the run ID, PID, log path, and exact status/watch commands.
 - Writes artifacts under `~/.researchbuddy/storage/<run_id>/` by default.
 - Use `--json` when another agent or script needs the startup response.

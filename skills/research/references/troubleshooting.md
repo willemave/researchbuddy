@@ -22,6 +22,14 @@ If package-manager access is blocked:
 - Report the exact install command needed for the host OS.
 - Do not treat the runtime as ready until `doctor` passes.
 
+## No search key
+
+Symptom:
+- `researchbuddy start` stops with `web search needs EXA_API_KEY, which is not set` (or another provider's key).
+
+Fix:
+- Ask the user to run `researchbuddy setup`. Do not choose Chrome for them.
+
 ## `codex` missing or not authenticated
 
 Symptom:

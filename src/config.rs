@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use serde_json::Value;
 
 use crate::constants::{default_data_dir, expand_tilde, APP_NAME, APP_VERSION};
@@ -410,6 +410,19 @@ impl Settings {
                 SearchProviderName::ALL.map(|p| p.as_str()).join(", ")
             ),
         }
+    }
+
+    /// The provider to search with, once its key is set. Without web search a report would rest on
+    /// Reddit and Hacker News alone.
+    pub fn ready_search_provider(&self) -> Result<SearchProviderName> {
+        let provider = self.effective_search_provider()?;
+        if let Some(key) = provider.env_key_name() {
+            ensure!(
+                !self.search_provider_api_key(provider).is_empty(),
+                "web search needs {key}, which is not set. Run `researchbuddy setup` to add a key or to choose another provider (Chrome needs no key)"
+            );
+        }
+        Ok(provider)
     }
 
     /// Size of the X lane: the request's choice, then `X_LANE_SIZE`, then the domain's default.
